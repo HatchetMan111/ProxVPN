@@ -124,6 +124,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/proxvpn/app/backend
 Environment=PROXVPN_WEB_PORT='"$WEB_PORT"'
+Environment=PROXVPN_NO_IPV6='"$NO_IPV6"'
 ExecStart=/opt/proxvpn/venv/bin/uvicorn main:app --host 0.0.0.0 --port '"$WEB_PORT"'
 Restart=always
 RestartSec=5
@@ -148,8 +149,20 @@ write_settings_file() {
     python3 - "$1" "$2" "$3" "$4" <<PYEOF
 import json, pathlib, sys
 p = pathlib.Path("/etc/proxvpn/settings.json")
-st = {"killswitch": sys.argv[1] == "1", "dns_servers": [x.strip() for x in sys.argv[2].split(",") if x.strip()],
-      "allow_cidr": sys.argv[3], "watchdog": sys.argv[4] == "1"}
+existing = {}
+try:
+    existing = json.loads(p.read_text())
+    if not isinstance(existing, dict): existing = {}
+except Exception:
+    existing = {}
+dns_arg = [x.strip() for x in sys.argv[2].split(",") if x.strip()]
+# preserve UI-tuned toggles/lists on UPDATE; env only fills gaps or explicit lists
+st = {
+    "killswitch": existing.get("killswitch", sys.argv[1] == "1"),
+    "dns_servers": dns_arg or existing.get("dns_servers", []),
+    "allow_cidr": sys.argv[3] or existing.get("allow_cidr", ""),
+    "watchdog": existing.get("watchdog", sys.argv[4] == "1"),
+}
 tmp = p.with_suffix(".tmp")
 tmp.write_text(json.dumps(st, indent=2))
 tmp.chmod(0o600)
@@ -171,10 +184,11 @@ ensure_settings() {
 
 write_killswitch() {
   msg_info "Generating nftables kill switch from settings (backend template)"
-  local RC=0
-  pct exec "$CT_ID" -- /opt/proxvpn/venv/bin/python /opt/proxvpn/app/backend/main.py regen || RC=$?
-  if [[ $RC -ne 0 ]]; then
-    msg_error "nftables regen failed inside the CT (see output above)"
+  local RC=0 REGEN_OUT
+  REGEN_OUT=$(pct exec "$CT_ID" -- env PROXVPN_NO_IPV6="$NO_IPV6" /opt/proxvpn/venv/bin/python /opt/proxvpn/app/backend/main.py regen) || RC=$?
+  if [[ $RC -ne 0 ]] || [[ "$REGEN_OUT" != *'"ok": true'* ]]; then
+    msg_error "nftables regen failed inside the CT:"
+    echo "$REGEN_OUT" | sed 's/^/    /'
     exit 1
   fi
   pct exec "$CT_ID" -- bash -ec '
@@ -182,7 +196,11 @@ write_killswitch() {
     printf "net.ipv4.ip_forward=1\n" > /etc/sysctl.d/99-proxvpn.conf
     sysctl -p /etc/sysctl.d/99-proxvpn.conf >/dev/null
   '
-  msg_ok "Kill switch applied: forwarding policy + DNS exceptions from settings"
+  if [[ "$NO_IPV6" == "1" ]]; then
+    msg_ok "Kill switch applied: IPv4 forwarding policy + DNS exceptions (IPv6 skipped, NO_IPV6=1)"
+  else
+    msg_ok "Kill switch applied: IPv4 + IPv6 forwarding policy + DNS exceptions from settings"
+  fi
 }
 
 write_watchdog() {
@@ -214,8 +232,50 @@ EOF
 }
 
 verify_service() {
-  sleep 3
-  pct exec "$CT_ID" -- bash -ec "systemctl is-active proxvpn >/dev/null && curl -fsS -m 10 http://localhost:${WEB_PORT}/api/health >/dev/null"
+  local i
+  for i in $(seq 1 10); do
+    if pct exec "$CT_ID" -- bash -ec "systemctl is-active proxvpn >/dev/null && curl -fsS -m 10 http://localhost:${WEB_PORT}/api/health >/dev/null" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Final summary box (install + update share it, so the run always ends the
+# same way: URL, password, next steps - nothing gets lost in log noise).
+print_summary() {
+  local MODE="$1"
+  CT_IP=$(pct exec "$CT_ID" -- hostname -I | awk '{print $1}')
+  local LINE="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo
+  echo -e "  ${GN}${LINE}${CL}"
+  if [[ "$MODE" == "UPDATE" ]]; then
+    echo -e "  ${GN}✓ Update complete${CL}  ·  CT ${CT_ID} (${CT_NAME})"
+  else
+    echo -e "  ${GN}✓ Install complete${CL}  ·  CT ${CT_ID} (${CT_NAME})"
+  fi
+  echo -e "  ${LINE}"
+  echo -e "  ${GN}Web UI:${CL}     http://${CT_IP}:${WEB_PORT}"
+  if [[ "${NEW_PW:-0}" == "1" ]]; then
+    echo -e "  ${GN}Password:${CL}   ${UI_PW}   ${YW}(save it now!)${CL}"
+  else
+    echo -e "  ${GN}Password:${CL}   unchanged — CT /etc/proxvpn/auth.json"
+  fi
+  echo -e "  ${LINE}"
+  echo -e "  ${YW}Next steps:${CL}"
+  echo "    1. Open the Web UI → card 'WireGuard-Setup' → paste your ProtonVPN"
+  echo "       WireGuard config (.conf, UDP 1194/51820 — not 443) → Save."
+  echo "    2. Click 'Verbinden', then 'Test' — the public IP must be a Proton IP."
+  echo "    3. Point clients to ${CT_IP} as default gateway (or add a static"
+  echo "       route on your router). The built-in 'Anleitung' card in the UI"
+  echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
+  [[ "${NEW_SETTINGS:-0}" == "1" ]] && echo "  Settings written (/etc/proxvpn/settings.json) — editable in the Web UI."
+  echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF}@ + watchdog)."
+  [[ -n "$ALLOW_CIDR" ]] && echo "  Forwarding restricted to ${ALLOW_CIDR} (ALLOW_CIDR)."
+  [[ -n "$DNS_SERVERS" ]] && echo "  DNS bypass for: ${DNS_SERVERS} (AdGuard/Pi-hole — see guide)."
+  echo -e "  ${GN}${LINE}${CL}"
+  echo
 }
 
 # ----------------------- PRECHECKS -----------------------
@@ -237,7 +297,7 @@ if [[ "$UPDATE" == "1" ]]; then
 
   pct exec "$CT_ID" -- bash -ec '
     set -e
-    export DEBIAN_FRONTEND=noninteractive
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
     apt-get update -qq
     apt-get install -y -qq curl ca-certificates python3 python3-venv >/dev/null
     mkdir -p /opt/proxvpn
@@ -265,18 +325,7 @@ if [[ "$UPDATE" == "1" ]]; then
   fi
 
   if verify_service; then
-    CT_IP=$(pct exec "$CT_ID" -- hostname -I | awk '{print $1}')
-    msg_ok "Update complete: http://${CT_IP}:${WEB_PORT}"
-    if [[ "${NEW_PW:-0}" == "1" ]]; then
-      echo -e "  ${GN}Web UI password (new):${CL} ${UI_PW}"
-    else
-      msg_ok "Web UI password unchanged (/etc/proxvpn/auth.json)"
-    fi
-    if [[ "${NEW_SETTINGS:-0}" == "1" ]]; then
-      msg_ok "Settings created (/etc/proxvpn/settings.json) - kill switch, DNS, CIDR now editable in the Web UI"
-    else
-      msg_ok "Settings unchanged (/etc/proxvpn/settings.json)"
-    fi
+    print_summary UPDATE
     exit 0
   fi
   msg_error "Update verification failed - service log:"
@@ -379,7 +428,7 @@ msg_ok "Container is up"
 # Node in the CT caused CPU spikes on small hosts and is a needless attack surface.
 msg_info "Installing base packages inside CT (this can take a few minutes)"
 pct exec "$CT_ID" -- bash -ec '
-  export DEBIAN_FRONTEND=noninteractive
+  export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
   apt-get update -qq
   apt-get install -y -qq wireguard nftables python3 python3-venv python3-pip \
     curl wget ca-certificates >/dev/null
@@ -419,8 +468,8 @@ ensure_settings
 write_killswitch
 msg_info "Installing systemd service (Restart=always, after network-online)"
 write_unit
-write_watchdog
 msg_ok "Service proxvpn enabled and started"
+write_watchdog
 
 msg_info "Verifying installation"
 if ! verify_service; then
@@ -430,13 +479,5 @@ if ! verify_service; then
 fi
 msg_ok "Service active, Web UI responds on port ${WEB_PORT}"
 
-CT_IP=$(pct exec "$CT_ID" -- hostname -I | awk '{print $1}')
-echo
-msg_ok "Install complete: http://${CT_IP}:${WEB_PORT}"
-echo -e "  ${GN}Web UI password:${CL} ${UI_PW}"
-echo -e "  ${YW}Login:${CL} http://${CT_IP}:${WEB_PORT}  (Passwort oben, oder in /etc/proxvpn/auth.json im CT)"
-msg_info "Next: paste your ProtonVPN WireGuard config in the Web UI (card 'Setup')."
-msg_info "The tunnel auto-reconnects after reboot (wg-quick@${WG_IF} is enabled on config save)."
-msg_info "Gateway use: point clients to ${CT_IP} as their default gateway (or add a static route on your router)."
-[[ -n "$ALLOW_CIDR" ]] && msg_info "Forwarding is restricted to ${ALLOW_CIDR} (ALLOW_CIDR)."
-echo
+NEW_PW=1
+print_summary INSTALL

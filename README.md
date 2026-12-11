@@ -57,8 +57,10 @@ Optionale Variablen vor dem Einzeiler:
 CT_ID=125 ALLOW_CIDR=192.168.1.0/24 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
 ```
 
-Das **Web-UI-Passwort** wird am Ende der Installation ausgegeben (und steht in
-`/etc/proxvpn/auth.json` im Container, Rechte 600).
+Das **Web-UI-Passwort** wird am Ende der Installation in einer Summary-Box
+ausgegeben (und steht in `/etc/proxvpn/auth.json` im Container, Rechte 600).
+Die Box fasst URL, Passwort und die nächsten Schritte zusammen – kein
+Scrollen im Log nötig.
 
 ## Anleitung in der Web-UI
 

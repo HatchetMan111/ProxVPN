@@ -83,17 +83,19 @@ function fmtBytes(n) {
 /* Live diagram: LAN -> ProxVPN -> Internet(Proton).
    green = traffic flows through the tunnel, red = kill switch blocks,
    amber = kill switch off, traffic leaves unfiltered. */
-function NetworkMap({ up, kill, unconfigured }) {
-  const flow = !!up
-  const blocked = !up && !!kill
-  const direct = !up && !kill
-  const hubNote = unconfigured
-    ? 'keine Config'
-    : flow
-      ? 'Tunnel aktiv'
-      : blocked
-        ? 'blockiert'
-        : 'direkt'
+function NetworkMap({ up, kill, unconfigured, loading }) {
+  const flow = !!up && !loading
+  const blocked = !loading && !up && !!kill
+  const direct = !loading && !up && !kill
+  const hubNote = loading
+    ? 'lädt…'
+    : unconfigured
+      ? 'keine Config'
+      : flow
+        ? 'Tunnel aktiv'
+        : blocked
+          ? 'blockiert'
+          : 'direkt'
   return (
     <svg viewBox="0 0 680 118" className="netmap" role="img" aria-label="Netzwerk-Diagramm">
       {/* LAN node */}
@@ -104,10 +106,10 @@ function NetworkMap({ up, kill, unconfigured }) {
       </g>
       {/* ProxVPN hub */}
       <g>
-        <rect x="256" y="16" width="168" height="86" rx="14" className={'node hub ' + (flow ? ' ok' : blocked ? ' bad' : ' warn')} />
+        <rect x="256" y="16" width="168" height="86" rx="14" className={'node hub ' + (loading ? '' : flow ? ' ok' : blocked ? ' bad' : ' warn')} />
         <text x="340" y="46" textAnchor="middle" className="node-emoji">🛡️</text>
         <text x="340" y="68" textAnchor="middle" className="node-label">ProxVPN Gateway</text>
-        <text x="340" y="88" textAnchor="middle" className={'node-note ' + (flow ? 'ok' : blocked ? 'bad' : 'warn')}>{hubNote}</text>
+        <text x="340" y="88" textAnchor="middle" className={'node-note ' + (loading ? '' : flow ? 'ok' : blocked ? 'bad' : 'warn')}>{hubNote}</text>
       </g>
       {/* Internet node */}
       <g>
@@ -342,7 +344,10 @@ export default function App() {
     setBusy('dnstest')
     setDnsTest(null)
     try {
-      const r = await api('dnstest', { method: 'POST' })
+      const r = await api('dnstest', {
+        method: 'POST',
+        body: JSON.stringify({ servers: draftDns }),
+      })
       setDnsTest(r.results)
       const allOk = r.results.length > 0 && r.results.every((x) => x.ok)
       toast(allOk ? 'Alle DNS-Server erreichbar' : 'Nicht alle DNS-Server erreichbar', allOk ? 'ok' : 'warn')
@@ -378,12 +383,16 @@ export default function App() {
   if (auth === null) return <div className="wrap"><p className="sub">Lade…</p></div>
   if (auth === true && !getToken()) return <Login onDone={() => setAuth(false)} />
 
+  const loading = !status
   const up = status?.up
   const kill = status?.killswitch_active
   const authOn = status?.auth_enabled || auth === true
   const pub = test?.public
   const unconfigured = status?.configured === false
   const counters = stats?.counters || {}
+  const draftDns = settings
+    ? (settings._dns || '').split(',').map((x) => x.trim()).filter(Boolean)
+    : []
   const dirty = settings && savedSettings && (
     settings.killswitch !== savedSettings.killswitch ||
     settings.watchdog !== savedSettings.watchdog ||
@@ -402,8 +411,8 @@ export default function App() {
           </div>
         </div>
         <div className="bar-right">
-          <span className={'badge ' + (kill ? 'ok' : 'bad')}>
-            {kill ? 'Kill Switch aktiv' : 'Kill Switch AUS'}
+          <span className={'badge ' + (loading ? 'load' : kill ? 'ok' : 'bad')}>
+            {loading ? 'Kill Switch …' : kill ? 'Kill Switch aktiv' : 'Kill Switch AUS'}
           </span>
           {authOn && (
             <button className="btn ghost" onClick={logout}>Abmelden</button>
@@ -419,15 +428,17 @@ export default function App() {
 
       {/* ===== status panel: diagram + tiles ===== */}
       <div className="panel">
-        <div className={'panel-top ' + (up ? 'ok' : kill ? 'bad' : 'warn')}>
+        <div className={'panel-top ' + (loading ? '' : up ? 'ok' : kill ? 'bad' : 'warn')}>
           <div className="panel-headline">
-            <span className={'dot ' + (up ? 'ok pulse' : 'bad')} />
+            <span className={'dot ' + (loading ? 'load' : up ? 'ok pulse' : 'bad')} />
             <div>
-              <div className={'hero-title ' + (up ? 'ok' : 'bad')}>
-                {up ? 'Tunnel aktiv' : 'Tunnel getrennt'}
+              <div className={'hero-title ' + (loading ? '' : up ? 'ok' : 'bad')}>
+                {loading ? 'Status lädt…' : up ? 'Tunnel aktiv' : 'Tunnel getrennt'}
               </div>
               <div className="sub">
-                {unconfigured
+                {loading
+                  ? 'Verbinde mit dem Gateway…'
+                  : unconfigured
                   ? 'Noch keine ProtonVPN-Config hinterlegt – unten einfügen.'
                   : up
                     ? 'Gesamter Client-Traffic läuft verschlüsselt über ProtonVPN.'
@@ -448,21 +459,21 @@ export default function App() {
               </button>
             </div>
           </div>
-          <NetworkMap up={up} kill={kill} unconfigured={unconfigured} />
+          <NetworkMap up={up} kill={kill} unconfigured={unconfigured} loading={loading} />
         </div>
         <div className="tiles">
           <Tile
             label="Tunnel"
-            tone={up ? 'ok' : 'bad'}
+            tone={loading ? undefined : up ? 'ok' : 'bad'}
             pulse={up}
-            value={up ? 'Verbunden' : 'Getrennt'}
-            sub={status?.endpoint || 'kein Endpoint'}
+            value={loading ? '…' : up ? 'Verbunden' : 'Getrennt'}
+            sub={loading ? 'lädt…' : status?.endpoint || 'kein Endpoint'}
           />
           <Tile
             label="Kill Switch"
-            tone={kill ? 'ok' : 'bad'}
-            value={kill ? 'aktiv' : 'aus'}
-            sub={kill ? 'Drop ohne Tunnel' : 'LAN-Traffic ungeschützt'}
+            tone={loading ? undefined : kill ? 'ok' : 'bad'}
+            value={loading ? '…' : kill ? 'aktiv' : 'aus'}
+            sub={loading ? 'lädt…' : kill ? 'Drop ohne Tunnel' : 'LAN-Traffic ungeschützt'}
           />
           <Tile
             label="Öffentliche IP"
@@ -478,10 +489,10 @@ export default function App() {
           <Tile label="Gateway-IP im LAN" value={status?.gateway_ip ?? '—'} sub="für Clients" />
           <Tile
             label="DNS-Bypass"
-            value={(savedSettings?.dns_servers || []).length
+            value={!savedSettings ? '—' : (savedSettings.dns_servers || []).length
               ? savedSettings.dns_servers.join(', ')
               : 'keiner'}
-            sub="AdGuard/Pi-hole direkt"
+            sub={savedSettings ? 'AdGuard/Pi-hole direkt' : 'lädt…'}
             mono={false}
           />
           <Tile
@@ -503,7 +514,7 @@ export default function App() {
           title="Firewall & Einstellungen"
           icon="🧯"
           accent={dirty}
-          right={dirty ? <span className="warn tiny">ungenom.</span> : null}
+          right={dirty ? <span className="warn tiny">nicht übernommen</span> : null}
         >
           {settingsError ? (
             <div className="stat">
@@ -560,7 +571,7 @@ export default function App() {
                 <button className="btn primary" disabled={busy !== null} onClick={saveSettings}>
                   {busy === 'settings' ? <span className="spin" /> : '💾 Anwenden'}
                 </button>
-                <button className="btn" disabled={busy !== null || !(settings.dns_servers || []).length} onClick={runDnsTest}>
+                <button className="btn" disabled={busy !== null || !draftDns.length} onClick={runDnsTest}>
                   {busy === 'dnstest' ? <span className="spin" /> : '🔍 DNS-Test'}
                 </button>
               </div>

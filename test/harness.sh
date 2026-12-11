@@ -32,6 +32,9 @@ test -f "$REPO/app/backend/static/index.html" && ok "dist committed" || bad "dis
 grep -q 'proxvpn_token' "$REPO/app/frontend/src/App.jsx" && ok "frontend login gate present" || bad "frontend login gate present"
 grep -q 'AdGuard / Pi-hole einbinden' "$REPO/app/frontend/src/App.jsx" && ok "embedded setup guide present" || bad "embedded setup guide present"
 grep -q 'Schnellstart' "$REPO/app/frontend/src/App.jsx" && ok "quick-start steps present" || bad "quick-start steps present"
+grep -q 'LC_ALL=C.UTF-8' "$REPO/install/proxvpn.sh" && ok "installer sets C.UTF-8 locale in CT" || bad "installer sets C.UTF-8 locale in CT"
+grep -q 'print_summary' "$REPO/install/proxvpn.sh" && ok "installer summary box present" || bad "installer summary box present"
+grep -q 'PROXVPN_NO_IPV6' "$REPO/install/proxvpn.sh" && ok "NO_IPV6 wired through unit+regen" || bad "NO_IPV6 wired through unit+regen"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
@@ -88,6 +91,9 @@ echo '2: eth0    inet 10.120.1.135/24 brd 10.120.1.255 scope global eth0'
 EOF
 cat > "$TMP/bin/wg-quick" <<'EOF'
 #!/bin/bash
+if [[ "$1" == "strip" && -n "${MOCK_STRIP_FAIL:-}" && -f "$MOCK_STRIP_FAIL" ]]; then
+  echo "wg-quick: invalid config" >&2; exit 1
+fi
 exit 0
 EOF
 cat > "$TMP/bin/curl" <<'EOF'
@@ -99,6 +105,7 @@ EOF
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 export MOCK_WG_UP="$TMP/wg.up"; touch "$MOCK_WG_UP"
+export MOCK_STRIP_FAIL="$TMP/strip.fail"
 export PROXVPN_AUTH_FILE="$TMP/etc/auth.json"
 export PROXVPN_WG_CONF="$TMP/wg/proton.conf"; mkdir -p "$TMP/wg"
 export PROXVPN_SETTINGS_FILE="$TMP/etc/settings.json"
@@ -134,7 +141,12 @@ ck("test public ip from tunnel", t["public"]["ip"] == "203.0.113.7")
 ck("test marks via=tunnel", t["public"]["via"] == "tunnel")
 
 r = c.post("/api/config", json={"config": "nope"}); ck("bad config rejected 400", r.status_code == 400)
-r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = x\n[Peer]\nPublicKey = y"}); ck("good config accepted", r.status_code == 200)
+r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = first\n[Peer]\nPublicKey = y"}); ck("good config accepted", r.status_code == 200)
+pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).touch()
+r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = SECOND-broken\n[Peer]\nPublicKey = z"})
+ck("broken config rejected 400", r.status_code == 400)
+ck("previous good config restored", "PrivateKey = first" in pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text())
+pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).unlink()
 
 r = c.post("/api/connect"); ck("connect ok", r.status_code == 200 and r.json()["ok"])
 r = c.post("/api/disconnect"); ck("disconnect ok", r.status_code == 200)
@@ -192,6 +204,31 @@ ck("dns normalized", st["dns_servers"] == ["192.168.178.111", "192.168.178.112"]
 # kill switch back ON
 r = c2.post("/api/settings", headers=H3, json={"killswitch": True})
 ck("killswitch re-enabled", r.status_code == 200 and "policy drop" in nft_conf.read_text())
+
+# dns_servers as comma string (API robustness)
+r = c2.post("/api/settings", headers=H3, json={"dns_servers": "192.168.178.111, 192.168.178.112"})
+ck("string dns accepted+split", r.status_code == 200 and r.json()["settings"]["dns_servers"] == ["192.168.178.111", "192.168.178.112"])
+
+# IPv6 dns + cidr use ip6 family keywords
+r = c2.post("/api/settings", headers=H3, json={"dns_servers": ["2001:db8::53"], "allow_cidr": "2001:db8::/32"})
+conf = nft_conf.read_text()
+ck("ipv6 dns uses ip6 keyword", "ip6 daddr 2001:db8::53" in conf)
+ck("ipv6 cidr uses ip6 keyword", "ip6 saddr 2001:db8::/32" in conf)
+
+# NO_IPV6 drops the proxvpn6 table, unset restores it
+os.environ["PROXVPN_NO_IPV6"] = "1"
+reg = m.regen_firewall()
+ck("NO_IPV6 regen excludes v6 table", reg["ok"] and "proxvpn6" not in nft_conf.read_text())
+os.environ.pop("PROXVPN_NO_IPV6", None)
+m.regen_firewall()
+ck("v6 table restored", "proxvpn6" in nft_conf.read_text())
+c2.post("/api/settings", headers=H3, json={"dns_servers": ["192.168.178.111"], "allow_cidr": ""})
+
+# dnstest on an explicit draft list (not yet saved)
+r = c2.post("/api/dnstest", headers=H3, json={"servers": ["127.0.0.1"]})
+ck("dnstest draft server tested", r.status_code == 200 and r.json()["results"][0]["server"] == "127.0.0.1")
+r = c2.post("/api/dnstest", headers=H3, json={"servers": ["bogus"]})
+ck("dnstest bad draft 400", r.status_code == 400)
 
 r = c2.post("/api/dnstest", headers=H3)
 ck("dnstest returns structure", r.status_code == 200 and isinstance(r.json()["results"], list))

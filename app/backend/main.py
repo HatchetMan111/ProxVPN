@@ -205,6 +205,8 @@ def _save_settings(st: dict) -> None:
 def _norm_dns_servers(raw) -> tuple[list[str], list[str]]:
     """Split input into normalized IPs and rejected entries (with reason)."""
     ok, bad = [], []
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace(";", ",").split(",")]
     for item in raw or []:
         entry = str(item).strip()
         if not entry:
@@ -220,17 +222,18 @@ def _validate_cidr(raw: str) -> str:
     cidr = str(raw or "").strip()
     if not cidr:
         return ""
-    ipaddress.ip_network(cidr, strict=False)  # raises ValueError -> 400
-    return cidr
+    return str(ipaddress.ip_network(cidr, strict=False))  # raises ValueError -> 400
 
 
 def _render_nftables(st: dict) -> str:
     """Render the complete nftables.conf (IPv4 + IPv6) from settings."""
     ks = bool(st.get("killswitch", True))
-    cidr = _validate_cidr(st.get("allow_cidr", ""))
+    cidr_raw = _validate_cidr(st.get("allow_cidr", ""))
+    cidr = ipaddress.ip_network(cidr_raw, strict=False) if cidr_raw else None
     dns, _bad = _norm_dns_servers(st.get("dns_servers", []))
     policy = "drop" if ks else "accept"
-    src = f"ip saddr {cidr} " if cidr else ""
+    # nft needs the matching family keyword: "ip6 saddr" for IPv6, "ip" for IPv4
+    src = f"{'ip6' if cidr and cidr.version == 6 else 'ip'} saddr {cidr} " if cidr else ""
 
     fwd = [
         "    ct state established,related accept",
@@ -238,8 +241,23 @@ def _render_nftables(st: dict) -> str:
         f'    iifname "{WG_IF}" oifname "eth0" counter accept comment "tunnel_rev"',
     ]
     for ip in dns:  # LAN DNS answers directly, never squeezed through the tunnel
-        fwd.append(f'    ip daddr {ip} udp dport 53 counter accept comment "dns"')
-        fwd.append(f'    ip daddr {ip} tcp dport 53 counter accept comment "dns"')
+        fam = "ip6" if ipaddress.ip_address(ip).version == 6 else "ip"
+        fwd.append(f'    {fam} daddr {ip} udp dport 53 counter accept comment "dns"')
+        fwd.append(f'    {fam} daddr {ip} tcp dport 53 counter accept comment "dns"')
+
+    v6_table = []
+    if os.environ.get("PROXVPN_NO_IPV6", "0") != "1":
+        v6_table = [f"""
+table inet proxvpn6 {{
+  chain forward {{
+    type filter hook forward priority 0; policy {policy};
+  }}
+  chain postrouting {{
+    type nat hook postrouting priority 100;
+    oifname "{WG_IF}" masquerade
+  }}
+}}
+"""]
 
     return f"""#!/usr/sbin/nft -f
 flush ruleset
@@ -259,16 +277,7 @@ table inet proxvpn {{
   }}
 }}
 
-table inet proxvpn6 {{
-  chain forward {{
-    type filter hook forward priority 0; policy {policy};
-  }}
-  chain postrouting {{
-    type nat hook postrouting priority 100;
-    oifname "{WG_IF}" masquerade
-  }}
-}}
-"""
+{chr(10).join(v6_table) if v6_table else ""}"""
 
 
 def regen_firewall() -> dict:
@@ -333,8 +342,8 @@ def _wg_status() -> dict:
         elif in_peer and transfer is None and stripped.startswith("transfer:"):
             transfer = stripped.split(":", 1)[1].strip()
     try:
-        configured = WG_CONF.exists()
-    except OSError:  # e.g. unreadable /etc/wireguard
+        configured = WG_CONF.stat().st_size > 0
+    except OSError:  # missing or unreadable /etc/wireguard
         configured = False
     return {
         "configured": configured,
@@ -366,7 +375,7 @@ def health():
 @app.post("/api/connect")
 def connect():
     try:
-        has_conf = WG_CONF.exists()
+        has_conf = WG_CONF.stat().st_size > 0
     except OSError:
         has_conf = False
     if not has_conf:
@@ -456,18 +465,41 @@ def save_config(body: dict):
     if "PrivateKey" not in conf:
         raise HTTPException(400, "Config has no PrivateKey.")
     try:
+        previous = WG_CONF.read_text() if WG_CONF.exists() and WG_CONF.stat().st_size > 0 else None
+    except OSError:
+        previous = None
+    was_up = _wg_status()["up"]
+    try:
         WG_CONF.parent.mkdir(parents=True, exist_ok=True)
         WG_CONF.write_text(conf + "\n")
         WG_CONF.chmod(0o600)
         rc, out, err = _run([WG_QUICK, "strip", str(WG_CONF)])
         if rc != 0:
+            # never destroy a working config because of a typo in the new one
+            if previous:
+                WG_CONF.write_text(previous)
+                WG_CONF.chmod(0o600)
+                raise HTTPException(400, f"wg-quick rejected the config (previous config restored): {err}")
             WG_CONF.unlink(missing_ok=True)
             raise HTTPException(400, f"wg-quick rejected the config: {err}")
         # Auto-reconnect after reboot (idempotent; harmless without tunnel up)
         _run(["systemctl", "enable", f"wg-quick@{WG_IF}"])
     except PermissionError as e:
         raise HTTPException(500, f"Cannot write {WG_CONF}: {e}")
-    return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True}
+    restarted = False
+    if was_up:
+        # the running interface still uses the old config - bounce it so the
+        # UI state matches what is actually saved
+        _run([WG_QUICK, "down", WG_IF], timeout=30)
+        rc, out, err = _run([WG_QUICK, "up", WG_IF], timeout=45)
+        if rc != 0:
+            return JSONResponse(status_code=500, content={
+                "error": "Config saved, but restarting the tunnel failed",
+                **_full_chain(rc, out, err, [WG_QUICK, "up", WG_IF]),
+                "status": _wg_status(),
+            })
+        restarted = True
+    return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True, "tunnel_restarted": restarted}
 
 
 @app.get("/api/settings")
@@ -501,19 +533,41 @@ def set_settings(body: dict):
     if errors:
         raise HTTPException(400, "; ".join(errors))
 
+    try:
+        previous_raw = SETTINGS_FILE.read_text() if SETTINGS_FILE.exists() else None
+    except OSError:
+        previous_raw = None
     _save_settings(st)
     fw = regen_firewall()
     if not fw["ok"]:
-        raise HTTPException(500, f"Firewall could not be applied: {fw.get('error')}")
+        # roll back: settings file must not claim a firewall that is not applied
+        try:
+            if previous_raw is None:
+                SETTINGS_FILE.unlink(missing_ok=True)
+            else:
+                SETTINGS_FILE.write_text(previous_raw)
+            regen_firewall()
+        except OSError:
+            pass
+        raise HTTPException(500, f"Firewall could not be applied (previous settings restored): {fw.get('error')}")
     _set_watchdog(bool(st["watchdog"]))
     return {"ok": True, "settings": st, "firewall": fw, **_wg_status()}
 
 
 @app.post("/api/dnstest")
-def dnstest():
-    """TCP-connect to port 53 of every configured DNS server (reachability)."""
+def dnstest(body: dict | None = None):
+    """TCP-connect to port 53 of every configured DNS server (reachability).
+
+    Optional body {"servers": [...]} tests exactly those IPs (the UI sends
+    its unsaved draft, so you can check an address before applying it).
+    """
+    servers = _merged_settings().get("dns_servers", [])
+    if body and body.get("servers") is not None:
+        servers, bad = _norm_dns_servers(body["servers"])
+        if bad:
+            raise HTTPException(400, "; ".join(bad))
     results = []
-    for ip in _merged_settings().get("dns_servers", []):
+    for ip in servers:
         t0 = time.monotonic()
         try:
             with socket.create_connection((ip, 53), timeout=5):
