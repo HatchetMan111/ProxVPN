@@ -280,6 +280,21 @@ verify_service() {
   return 1
 }
 
+# Inside-CT health can pass while the UI is still unreachable from the LAN
+# (wrong IP after a restart, bridge/firewall issue). Probe from the host
+# itself and warn loudly - never silently succeed with a dead UI.
+warn_if_unreachable_from_host() {
+  local IP
+  IP=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}')
+  [[ -n "$IP" ]] || return 0
+  if ! wget -qT 5 -O /dev/null "http://${IP}:${WEB_PORT}/api/health" 2>/dev/null; then
+    msg_error "Web UI inside CT ok, but NOT reachable from the host at http://${IP}:${WEB_PORT}"
+    msg_error "Check CT networking/bridge/firewall - and open EXACTLY this IP in the browser"
+  else
+    msg_ok "Web UI also reachable from host (${IP}:${WEB_PORT})"
+  fi
+}
+
 # WireGuard needs /dev/net/tun inside the (unprivileged) LXC. Without the
 # cgroup allow + bind mount in the LXC config, wg-quick up can never create
 # the interface - 'wg show' fails with 'No such device' and the UI shows
@@ -290,6 +305,14 @@ ensure_tun_conf() {
   [[ -f "$CONF" ]] || return 0
   grep -q '10:200' "$CONF" || printf '\nlxc.cgroup2.devices.allow: c 10:200 rwm\n' >> "$CONF"
   grep -q '/dev/net/tun' "$CONF" || printf 'lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file\n' >> "$CONF"
+}
+
+# Undo ensure_tun_conf (used when the passthrough lines keep a CT from
+# starting on a given PVE version - a dead CT is worse than a missing TUN).
+remove_tun_conf_lines() {
+  local CONF="/etc/pve/lxc/${CT_ID}.conf"
+  [[ -f "$CONF" ]] || return 0
+  sed -i '/c 10:200/d; /\/dev\/net\/tun/d' "$CONF"
 }
 
 wait_ct_up() {
@@ -312,8 +335,19 @@ ensure_tun_device() {
   pct restart "$CT_ID" >/dev/null 2>&1 || { pct stop "$CT_ID" >/dev/null 2>&1 || true; pct start "$CT_ID" >/dev/null; }
   if wait_ct_up; then
     msg_ok "TUN device passthrough active (WireGuard can now create its interface)"
+    return 0
+  fi
+  # The passthrough lines keep this PVE version from starting the CT.
+  # Roll them back and bring the CT up again - a running CT without TUN
+  # (diagnose will flag it) is far better than a dead container.
+  msg_error "CT ${CT_ID} did not come back with TUN passthrough - rolling its lines back out and restarting again"
+  pct stop "$CT_ID" >/dev/null 2>&1 || true
+  remove_tun_conf_lines
+  pct start "$CT_ID" >/dev/null
+  if wait_ct_up; then
+    msg_ok "CT recovered (without TUN passthrough - the UI Diagnose will show this)"
   else
-    msg_error "CT ${CT_ID} did not come back after the TUN restart - check 'pct status ${CT_ID}'"
+    msg_error "CT ${CT_ID} still not reachable - check 'pct status ${CT_ID}' and 'pct start ${CT_ID}'"
     exit 1
   fi
 }
@@ -405,6 +439,7 @@ if [[ "$UPDATE" == "1" ]]; then
   fi
 
   if verify_service; then
+    warn_if_unreachable_from_host
     print_summary UPDATE
     exit 0
   fi
@@ -501,7 +536,14 @@ msg_ok "Container ${CT_ID} (${CT_NAME}) started (TUN passthrough active)"
 
 # Wait for container init (avoid pct exec race right after start)
 msg_info "Waiting for container to finish booting"
-wait_ct_up || { msg_error "Container did not become reachable within 30s."; exit 1; }
+if ! wait_ct_up; then
+  msg_error "CT did not come up with TUN passthrough - rolling those lines back and retrying"
+  pct stop "$CT_ID" >/dev/null 2>&1 || true
+  remove_tun_conf_lines
+  pct start "$CT_ID" >/dev/null
+  wait_ct_up || { msg_error "Container did not become reachable within 30s - check 'pct status ${CT_ID}'"; exit 1; }
+  msg_info "Continuing without TUN passthrough (the UI Diagnose will flag it)"
+fi
 sleep 2
 msg_ok "Container is up"
 
@@ -549,6 +591,7 @@ if ! verify_service; then
   exit 1
 fi
 msg_ok "Service active, Web UI responds on port ${WEB_PORT}"
+warn_if_unreachable_from_host
 
 NEW_PW=1
 print_summary INSTALL

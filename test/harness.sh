@@ -42,6 +42,8 @@ grep -q 'resolvconf' "$REPO/install/proxvpn.sh" && ok "resolvconf installed (Pro
 grep -q 'fetch_app_sources' "$REPO/install/proxvpn.sh" && ok "tarball fetch shared helper" || bad "tarball fetch shared helper"
 grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified before extract" || bad "tarball integrity verified before extract"
 grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct logs" || ok "catch avoids invalid pct logs"
+grep -q 'remove_tun_conf_lines' "$REPO/install/proxvpn.sh" && ok "TUN passthrough rollback present" || bad "TUN passthrough rollback present"
+grep -q 'warn_if_unreachable_from_host' "$REPO/install/proxvpn.sh" && ok "host-side UI reachability check present" || bad "host-side UI reachability check present"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
