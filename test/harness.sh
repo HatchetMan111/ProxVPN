@@ -39,6 +39,9 @@ grep -q 'nesting=1,keyctl=1' "$REPO/install/proxvpn.sh" && ok "keyctl feature se
 grep -q '10:200' "$REPO/install/proxvpn.sh" && ok "TUN cgroup passthrough present" || bad "TUN cgroup passthrough present"
 grep -q 'ensure_tun_device' "$REPO/install/proxvpn.sh" && ok "UPDATE retrofits TUN device" || bad "UPDATE retrofits TUN device"
 grep -q 'resolvconf' "$REPO/install/proxvpn.sh" && ok "resolvconf installed (Proton DNS directive)" || bad "resolvconf installed"
+grep -q 'fetch_app_sources' "$REPO/install/proxvpn.sh" && ok "tarball fetch shared helper" || bad "tarball fetch shared helper"
+grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified before extract" || bad "tarball integrity verified before extract"
+grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct logs" || ok "catch avoids invalid pct logs"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)

@@ -159,7 +159,8 @@ Passwort beim Update explizit neu. Alternativ von Hand:
 
 ```bash
 pct exec <CT-ID> -- bash -ec '
-  wget -qO- https://github.com/HatchetMan111/ProxVPN/archive/refs/heads/main.tar.gz | tar -xz -C /opt/proxvpn --strip-components=1
+  wget -O /tmp/proxvpn.tar.gz https://github.com/HatchetMan111/ProxVPN/archive/refs/heads/main.tar.gz
+  gzip -t /tmp/proxvpn.tar.gz && tar -xzf /tmp/proxvpn.tar.gz -C /opt/proxvpn --strip-components=1
   /opt/proxvpn/venv/bin/pip install -q -r /opt/proxvpn/app/backend/requirements.txt
   systemctl restart proxvpn'
 ```

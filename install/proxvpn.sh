@@ -29,7 +29,8 @@ set -euo pipefail
 
 # ----------------------- VARIABLES -----------------------
 APP="proxvpn"
-REPO_URL="https://github.com/HatchetMan111/ProxVPN"
+APP_OWNER="HatchetMan111"
+REPO_URL="https://github.com/${APP_OWNER}/${APP}"
 REPO_TARBALL="${REPO_URL}/archive/refs/heads/main.tar.gz"
 WEB_PORT="${WEB_PORT:-8090}"
 WG_IF="proton"                 # wireguard interface name (matches /etc/wireguard/proton.conf)
@@ -70,16 +71,20 @@ msg_error()   { echo -e "  ${RD}[ERROR]${CL} $1"; }
 # Full error chain on any failure: line, command, exit code, logs
 trap 'catch $? $LINENO "$BASH_COMMAND"' ERR
 catch() {
-  msg_error "Install failed at line $2 while executing: $3"
+  local CMD_HEAD
+  CMD_HEAD=$(printf '%s' "$3" | head -n 1)
+  msg_error "Install failed at line $2"
+  msg_error "Command: ${CMD_HEAD}"
   msg_error "Exit code: $1"
   if pct status "$CT_ID" >/dev/null 2>&1; then
-    echo -e "  ${RD}--- last container log ---${CL}"
-    pct logs "$CT_ID" 2>&1 | tail -n 40 || true
-    echo -e "  ${RD}--- proxvpn service log (if any) ---${CL}"
-    pct exec "$CT_ID" -- journalctl -u proxvpn --no-pager -n 40 2>&1 | tail -n 40 || true
+    pct status "$CT_ID" 2>&1 | sed 's/^/    /' || true
+    echo -e "  ${RD}--- proxvpn service log, this boot (if any) ---${CL}"
+    pct exec "$CT_ID" -- journalctl -b -u proxvpn --no-pager -n 40 2>&1 | tail -n 40 || true
+    echo -e "  ${RD}--- system errors, this boot (if any) ---${CL}"
+    pct exec "$CT_ID" -- journalctl -b -p err --no-pager -n 20 2>&1 | tail -n 20 || true
   fi
   echo -e "  ${RD}--- rerun with full trace ---${CL}"
-  echo "  bash -x <(wget -qO- ${REPO_URL}/install/${APP}.sh)"
+  echo "  bash -x <(wget -qO- https://raw.githubusercontent.com/${APP_OWNER}/${APP}/main/install/${APP}.sh)"
   exit "$1"
 }
 
@@ -92,6 +97,39 @@ gen_password() {
   else
     python3 -c 'import secrets; print(secrets.token_urlsafe(12))'
   fi
+}
+
+# Fetch the app tarball into the CT and copy it into place.
+# Robust by design: download to a temp file with retries, verify the gzip
+# stream ('unexpected end of file' = truncated download, usually a transient
+# network/DNS hiccup), extract into a staging dir and only then copy over
+# /opt/proxvpn - a half-downloaded archive can never leave a half-updated
+# installation behind. Runs one pct exec; callers keep their own apt/setup.
+fetch_app_sources() {
+  pct exec "$CT_ID" -- bash -ec '
+    set -e
+    export LC_ALL=C.UTF-8 LANG=C.UTF-8
+    rm -rf /tmp/proxvpn-stage
+    mkdir -p /tmp/proxvpn-stage /opt/proxvpn
+    ok=0
+    for attempt in 1 2 3; do
+      if wget -q -t 2 -T 60 -O /tmp/proxvpn.tar.gz "'"$REPO_TARBALL"'"; then
+        if gzip -t /tmp/proxvpn.tar.gz 2>/dev/null; then ok=1; break; fi
+        echo "INFO: tarball download truncated/corrupt (attempt $attempt) - retrying" >&2
+      else
+        echo "INFO: tarball download failed (attempt $attempt) - retrying" >&2
+      fi
+      sleep 3
+    done
+    [[ $ok == 1 ]] || { echo "ERROR: tarball download failed after 3 attempts: '"$REPO_TARBALL"'" >&2; exit 1; }
+    tar -xzf /tmp/proxvpn.tar.gz -C /tmp/proxvpn-stage --strip-components=1
+    test -f /tmp/proxvpn-stage/app/backend/main.py || {
+      echo "ERROR: app sources incomplete in tarball" >&2; exit 1; }
+    test -f /tmp/proxvpn-stage/app/backend/static/index.html || {
+      echo "ERROR: bundled frontend (app/backend/static) missing in tarball" >&2; exit 1; }
+    cp -a /tmp/proxvpn-stage/. /opt/proxvpn/
+    rm -rf /tmp/proxvpn-stage /tmp/proxvpn.tar.gz
+  '
 }
 
 # Write /etc/proxvpn/auth.json inside the CT. The password travels as an argv
@@ -340,11 +378,12 @@ if [[ "$UPDATE" == "1" ]]; then
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
     apt-get update -qq
     apt-get install -y -qq curl ca-certificates python3 python3-venv wireguard nftables python3-pip resolvconf >/dev/null
-    mkdir -p /opt/proxvpn
-    wget -qO- "'"$REPO_TARBALL"'" | tar -xz -C /opt/proxvpn --strip-components=1
-    test -f /opt/proxvpn/app/backend/main.py
-    test -f /opt/proxvpn/app/backend/static/index.html || {
-      echo "ERROR: bundled frontend (app/backend/static) missing in tarball" >&2; exit 1; }
+  '
+
+  msg_info "Fetching updated ${APP} sources (with download retry)"
+  fetch_app_sources
+  msg_ok "App sources refreshed in /opt/proxvpn"
+  pct exec "$CT_ID" -- bash -ec '
     python3 -m venv /opt/proxvpn/venv
     /opt/proxvpn/venv/bin/pip install --quiet -r /opt/proxvpn/app/backend/requirements.txt
   '
@@ -479,19 +518,8 @@ pct exec "$CT_ID" -- bash -ec '
 msg_ok "Base packages installed"
 
 # ----------------------- INSIDE CT: APP -----------------------
-msg_info "Fetching ${APP} from GitHub"
-pct exec "$CT_ID" -- bash -ec '
-  mkdir -p /opt/proxvpn
-  wget -qO- "'"$REPO_TARBALL"'" | tar -xz -C /opt/proxvpn --strip-components=1
-  test -f /opt/proxvpn/app/backend/main.py || {
-    echo "ERROR: app sources incomplete, tarball download failed" >&2
-    exit 1
-  }
-  test -f /opt/proxvpn/app/backend/static/index.html || {
-    echo "ERROR: bundled frontend (app/backend/static/index.html) missing" >&2
-    exit 1
-  }
-'
+msg_info "Fetching ${APP} from GitHub (with download retry)"
+fetch_app_sources
 msg_ok "App sources in place (/opt/proxvpn, frontend prebuilt)"
 
 msg_info "Setting up Python backend (venv + FastAPI)"
