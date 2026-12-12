@@ -471,19 +471,31 @@ def _has_global_ipv6() -> bool:
     return rc == 0 and bool(out.strip())
 
 
-def _sanitize_allowed_ips(conf: str) -> tuple[str, str | None]:
-    """Proton configs carry '::/0' in AllowedIPs. On IPv4-only containers
-    wg-quick up dies trying to add that IPv6 default route ('rtnetlink:
-    Cannot add'), so drop the v6 catch-all when there is no global IPv6.
+def _sanitize_ipv6_entries(conf: str) -> tuple[str, str | None]:
+    """Proton configs ship IPv6 entries in Address/DNS (2a07:b944::...) and
+    ::/0 in AllowedIPs. On IPv4-only containers wg-quick up dies trying to
+    configure them ('rtnetlink: Cannot add'), so drop every IPv6 entry from
+    Address/DNS/AllowedIPs when the container has no global IPv6 address.
     Returns (config, note-or-None)."""
-    if "::/0" not in conf or _has_global_ipv6():
+    if _has_global_ipv6():
         return conf, None
-    cleaned = re.sub(r"::/0,\s*", "", conf)
-    cleaned = re.sub(r",\s*::/0", "", cleaned)
-    cleaned = cleaned.replace("::/0", "")
-    if "0.0.0.0/0" not in cleaned:
-        return conf, None  # would leave AllowedIPs empty - keep original
-    return cleaned, "IPv6-Catch-all (::/0) aus AllowedIPs entfernt, weil der Container keine globale IPv6-Adresse hat (IPv4-only-LAN)."
+    out_lines: list[str] = []
+    adjusted_keys: list[str] = []
+    for line in conf.splitlines():
+        m = re.match(r"^(\s*(Address|DNS|AllowedIPs)\s*=\s*)(.+)$", line)
+        if m and ":" in m.group(3):
+            entries = [e.strip() for e in m.group(3).split(",")]
+            kept = [e for e in entries if ":" not in e]
+            if kept and len(kept) != len(entries):
+                out_lines.append(m.group(1) + ", ".join(kept))
+                adjusted_keys.append(m.group(2))
+                continue
+        out_lines.append(line)
+    if not adjusted_keys:
+        return conf, None
+    note = ("IPv6-Einträge aus " + ", ".join(adjusted_keys) +
+            " entfernt, weil der Container keine globale IPv6-Adresse hat (IPv4-only-LAN).")
+    return "\n".join(out_lines), note
 
 
 _WG_KNOWN_KEYS = {
@@ -554,7 +566,7 @@ def save_config(body: dict):
     conf = conf[conf.index("[Interface]"):].strip()
     if "PrivateKey" not in conf:
         raise HTTPException(400, "Config has no PrivateKey.")
-    conf, config_adjusted = _sanitize_allowed_ips(conf)
+    conf, config_adjusted = _sanitize_ipv6_entries(conf)
     try:
         previous = WG_CONF.read_text() if WG_CONF.exists() and WG_CONF.stat().st_size > 0 else None
     except OSError:

@@ -278,6 +278,16 @@ r = c2.post("/api/config", headers=H3, json={"config": "[Interface]\nPrivateKey 
 saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
 ck("::/0 sanitized on IPv4-only CT", r.status_code == 200 and "::/0" not in saved and "0.0.0.0/0" in saved)
 ck("sanitize reported to UI", bool(r.json().get("config_adjusted")))
+
+# Full Proton-shaped config: IPv6 in Address/DNS must go too (IPv4-only CT)
+KEY = "A" * 43 + "="
+proton_conf = ("[Interface]\nPrivateKey = " + KEY + "\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\n"
+               "DNS = 10.2.0.1, 2a07:b944::2:1\n[Peer]\nPublicKey = " + KEY +
+               "\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 149.88.27.236:51820\nPersistentKeepalive = 25")
+r = c2.post("/api/config", headers=H3, json={"config": proton_conf})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("proton v6 entries sanitized (Address/DNS/AllowedIPs)", r.status_code == 200 and "2a07" not in saved and "::/0" not in saved)
+ck("proton v4 entries kept", "Address = 10.2.0.2/32" in saved and "DNS = 10.2.0.1" in saved and "0.0.0.0/0" in saved)
 r = c2.post("/api/diagnose", headers=H3)
 names = [c["name"] for c in r.json()["checks"]] if r.status_code == 200 else []
 ck("diagnose returns check chain", r.status_code == 200 and "WireGuard-Config vorhanden" in names and "/dev/net/tun vorhanden (LXC-Gerät)" in names)

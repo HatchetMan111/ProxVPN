@@ -349,7 +349,7 @@ print_summary() {
   echo "       route on your router). The built-in 'Anleitung' card in the UI"
   echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
   [[ "${NEW_SETTINGS:-0}" == "1" ]] && echo "  Settings written (/etc/proxvpn/settings.json) — editable in the Web UI."
-  echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF}@ + watchdog)."
+  echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF} + watchdog)."
   [[ -n "$ALLOW_CIDR" ]] && echo "  Forwarding restricted to ${ALLOW_CIDR} (ALLOW_CIDR)."
   [[ -n "$DNS_SERVERS" ]] && echo "  DNS bypass for: ${DNS_SERVERS} (AdGuard/Pi-hole — see guide)."
   echo -e "  ${GN}${LINE}${CL}"
