@@ -20,6 +20,7 @@ stays open (the installer always writes the file and prints the password once).
 """
 from __future__ import annotations
 
+import base64
 import hmac
 import ipaddress
 import json
@@ -485,6 +486,59 @@ def _sanitize_allowed_ips(conf: str) -> tuple[str, str | None]:
     return cleaned, "IPv6-Catch-all (::/0) aus AllowedIPs entfernt, weil der Container keine globale IPv6-Adresse hat (IPv4-only-LAN)."
 
 
+_WG_KNOWN_KEYS = {
+    "privatekey", "address", "dns", "listenport", "mtu", "table",
+    "preup", "postup", "predown", "postdown", "saveconfig",
+    "publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive",
+}
+
+
+def _clean_and_validate_config(conf: str) -> tuple[str | None, str]:
+    """Fallback when 'wg-quick strip' rejects a config: keep only real
+    WireGuard lines (sections + known keys + comments) and validate the
+    essentials ourselves (32-byte base64 keys, endpoint present).
+    Returns (cleaned_config | None, problems)."""
+    kept: list[str] = []
+    section = None
+    iface: dict[str, list[str]] = {}
+    peer: dict[str, list[str]] = {}
+    for line in conf.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            kept.append(line)
+            continue
+        m = re.match(r"^\[(Interface|Peer)\]\s*(?:[#;].*)?$", stripped)
+        if m:
+            section = m.group(1).lower()
+            kept.append(line)
+            continue
+        m = re.match(r"^([A-Za-z]+)\s*=\s*(.+)$", stripped)
+        if m and section and m.group(1).lower() in _WG_KNOWN_KEYS:
+            kept.append(line)
+            target = iface if section == "interface" else peer
+            target.setdefault(m.group(1).lower(), []).append(m.group(2).strip())
+
+    def _valid_key(values: list[str]) -> bool:
+        for v in values:
+            try:
+                if len(base64.b64decode(v, validate=True)) == 32:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    problems = []
+    if not _valid_key(iface.get("privatekey", [])):
+        problems.append("PrivateKey fehlt oder ist kein gültiger 32-Byte-Schlüssel (komplette [Interface]-Sektion einfügen?)")
+    if not _valid_key(peer.get("publickey", [])):
+        problems.append("PublicKey fehlt oder ist ungültig ([Peer]-Sektion vorhanden?)")
+    if not peer.get("endpoint"):
+        problems.append("Endpoint fehlt in [Peer]")
+    if problems:
+        return None, "; ".join(problems)
+    return "\n".join(kept).strip(), ""
+
+
 @app.post("/api/config")
 def save_config(body: dict):
     raw = body.get("config", "")
@@ -495,6 +549,9 @@ def save_config(body: dict):
     conf = conf.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
     if not conf or "[Interface]" not in conf or "[Peer]" not in conf:
         raise HTTPException(400, "Config does not look like a WireGuard config ([Interface]/[Peer] missing).")
+    # Users copy the Proton config together with surrounding text (mail,
+    # chat, instructions) - only the block starting at [Interface] is config.
+    conf = conf[conf.index("[Interface]"):].strip()
     if "PrivateKey" not in conf:
         raise HTTPException(400, "Config has no PrivateKey.")
     conf, config_adjusted = _sanitize_allowed_ips(conf)
@@ -503,19 +560,30 @@ def save_config(body: dict):
     except OSError:
         previous = None
     was_up = _wg_status()["up"]
+    strip_warning = None
     try:
         WG_CONF.parent.mkdir(parents=True, exist_ok=True)
         WG_CONF.write_text(conf + "\n")
         WG_CONF.chmod(0o600)
         rc, out, err = _run([WG_QUICK, "strip", str(WG_CONF)])
         if rc != 0:
-            # never destroy a working config because of a typo in the new one
-            if previous:
+            # wg-quick strip is strict (and occasionally quirky in minimal
+            # containers). If our own parser accepts the config, save the
+            # cleaned version and let the tunnel start be the judge.
+            cleaned, problem = _clean_and_validate_config(conf)
+            if cleaned:
+                WG_CONF.write_text(cleaned + "\n")
+                WG_CONF.chmod(0o600)
+                conf = cleaned
+                strip_warning = err
+            elif previous:
+                # never destroy a working config because of a typo in the new one
                 WG_CONF.write_text(previous)
                 WG_CONF.chmod(0o600)
-                raise HTTPException(400, f"wg-quick rejected the config (previous config restored): {err}")
-            WG_CONF.unlink(missing_ok=True)
-            raise HTTPException(400, f"wg-quick rejected the config: {err}")
+                raise HTTPException(400, f"wg-quick rejected the config (previous config restored): {err} | Eigene Prüfung: {problem}")
+            else:
+                WG_CONF.unlink(missing_ok=True)
+                raise HTTPException(400, f"wg-quick rejected the config: {err} | Eigene Prüfung: {problem}")
         # Auto-reconnect after reboot (idempotent; harmless without tunnel up)
         _run(["systemctl", "enable", f"wg-quick@{WG_IF}"])
     except PermissionError as e:
@@ -532,12 +600,15 @@ def save_config(body: dict):
         _wg_down()
         rc, out, err = _wg_up()
         if rc != 0:
-            return JSONResponse(status_code=500, content={
-                "error": "Config saved, but restarting the tunnel failed",
+            # NOTE: the config IS saved - report it as tunnel_error (200),
+            # not as a rejection; a 500 here made the UI claim the config
+            # was refused although it was written to disk.
+            tunnel_error = {
                 **_full_chain(rc, out, err, [WG_QUICK, "up", WG_IF]),
-                "status": _wg_status(),
-            })
-        restarted = True
+                "hint": "Config ist gespeichert, aber der Neustart des Tunnels ist fehlgeschlagen. Run Diagnose in the UI.",
+            }
+        else:
+            restarted = True
     else:
         rc, out, err = _wg_up()
         if rc != 0:
@@ -549,7 +620,8 @@ def save_config(body: dict):
             started = True
     return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True,
             "tunnel_restarted": restarted, "tunnel_started": started,
-            "tunnel_error": tunnel_error, "config_adjusted": config_adjusted}
+            "tunnel_error": tunnel_error, "config_adjusted": config_adjusted,
+            "strip_warning": strip_warning}
 
 
 @app.get("/api/settings")

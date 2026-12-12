@@ -95,7 +95,7 @@ Ursachen:
 | Interface aktiv, aber alter/fehlender Handshake | Falscher Server/Port oder UDP blockiert | Proton-Config neu erzeugen (UDP **1194** statt 51820 probieren), ggf. `PersistentKeepalive = 25` in `[Peer]` ergänzen |
 | Endpoint nicht auflösbar | CT-DNS kaputt (Hostnamen müssen *vor* dem Tunnelstart via Router-DNS auflösen) | DHCP/DNS des CT prüfen; kein separates `resolvconf`-Gefummel nötig |
 | `wg-quick up` schlägt im Log fehl | Config ungültig oder Interface schon da | Log im Diagnose-Ergebnis lesen; sauber neu: „■ Trennen“ → Config erneut speichern |
-| Config wird beim Einfügen abgelehnt | Windows-Zeilenenden (CRLF) oder BOM in der kopierten Datei | Behoben: die UI normalisiert CRLF/BOM automatisch vor der Validierung |
+| Config wird beim Einfügen abgelehnt | Windows-Zeilenenden (CRLF)/BOM, Text vor `[Interface]`, oder `wg-quick strip` stolpert | Behoben: Normalisierung + Block ab `[Interface]` + eigener Parser als Fallback (Keys als 32-Byte-Base64) – die Config wird dann gespeichert, der Tunnel-Start entscheidet |
 | `wg-quick up` scheitert an Routen (`rtnetlink: Cannot add`) | Proton-`AllowedIPs` enthält `::/0`, CT hat aber keine globale IPv6 | Behoben: Beim Speichern wird `::/0` auf IPv4-only-CTs automatisch entfernt (Hinweis im Toast) |
 | `resolvconf not found` im wg-quick-Log | Paket fehlt (Proton-Config setzt `DNS = …`) | Behoben: `resolvconf` ist in den apt-Listen von Install + Update |
 

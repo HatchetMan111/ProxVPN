@@ -163,6 +163,15 @@ saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
 ck("CRLF/BOM config accepted", r.status_code == 200)
 ck("CRLF normalized to LF", "\r" not in saved and saved.startswith("[Interface]"))
 
+# strip rejects but own parser accepts (prose around a valid config) -> saved cleaned
+pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).touch()
+KEY = "A" * 43 + "="
+r = c.post("/api/config", json={"config": f"Hier ist meine Config:\n[Interface]\nPrivateKey = {KEY}\n[Peer]\nPublicKey = {KEY}\nEndpoint = example.invalid:51820\nDanke!"})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("prose-prefixed config accepted via parser fallback", r.status_code == 200 and bool(r.json().get("strip_warning")))
+ck("prose stripped from saved config", saved.startswith("[Interface]") and "Hier ist meine" not in saved and "Danke" not in saved)
+pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).unlink()
+
 r = c.post("/api/connect"); ck("connect ok", r.status_code == 200 and r.json()["ok"])
 r = c.post("/api/disconnect"); ck("disconnect ok", r.status_code == 200)
 

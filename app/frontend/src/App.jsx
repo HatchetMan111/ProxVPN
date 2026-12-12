@@ -317,7 +317,9 @@ export default function App() {
         })
         toast('Config gespeichert, Tunnel-Start fehlgeschlagen', 'bad')
       } else if (r.tunnel_started || r.tunnel_restarted) {
-        toast(r.config_adjusted ? 'Config gespeichert (IPv6-Route angepasst) – Tunnel läuft' : 'WireGuard-Config gespeichert – Tunnel läuft')
+        toast(r.strip_warning
+          ? 'Config gespeichert (wg-quick-Warnung, siehe Diagnose) – Tunnel läuft'
+          : r.config_adjusted ? 'Config gespeichert (IPv6-Route angepasst) – Tunnel läuft' : 'WireGuard-Config gespeichert – Tunnel läuft')
       } else {
         toast('WireGuard-Config gespeichert – Auto-Reconnect aktiv')
       }
