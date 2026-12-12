@@ -76,8 +76,33 @@ die wichtigsten Schritte stehen also direkt dort, wo man sie braucht.
    (ProtonVPN → Downloads → WireGuard; dort „Create WireGuard configuration“
    mit **UDP 1194/51820** – Port 443/UDP wird von manchen Proton-Servern nicht
    per Standard-WireGuard unterstützt)
-3. In der Web UI unter **Setup** die `.conf` einfügen → speichern (wird validiert, Rechte 600)
-4. **Verbinden** → **Test** zeigt die öffentliche IP **durch den Tunnel**
+3. In der Web UI unter **Setup** den kompletten Inhalt der `.conf` einfügen →
+   speichern (wird validiert, Rechte 600). **Der Tunnel startet danach automatisch.**
+4. Kachel „Tunnel“ muss grün sein → **Test** zeigt die öffentliche IP
+   **durch den Tunnel** (muss eine Proton-IP sein, nicht deine Heim-IP)
+
+### Tunnel startet nicht?
+
+Erst in der Web UI den Button **„🔍 Diagnose“** drücken – er prüft die ganze
+Kette (Config vorhanden → von `wg-quick` akzeptiert → `/dev/net/tun` im LXC →
+Interface aktiv → Handshake frisch → Endpoint auflösbar → Auto-Start aktiv →
+Default-Route → Kill Switch) und zeigt das `wg-quick@proton`-Log. Die häufigsten
+Ursachen:
+
+| Symptom | Ursache | Fix |
+|---|---|---|
+| Kachel „Tunnel: Getrennt“, Diagnose: TUN fehlt | LXC-Conf ohne TUN-Passthrough (ältere Installation) | Auf dem Host `UPDATE=1` ausführen – trägt `cgroup 10:200` + `mount.entry /dev/net/tun` nach und startet den CT einmal neu |
+| Interface aktiv, aber alter/fehlender Handshake | Falscher Server/Port oder UDP blockiert | Proton-Config neu erzeugen (UDP **1194** statt 51820 probieren), ggf. `PersistentKeepalive = 25` in `[Peer]` ergänzen |
+| Endpoint nicht auflösbar | CT-DNS kaputt (Hostnamen müssen *vor* dem Tunnelstart via Router-DNS auflösen) | DHCP/DNS des CT prüfen; kein separates `resolvconf`-Gefummel nötig |
+| `wg-quick up` schlägt im Log fehl | Config ungültig oder Interface schon da | Log im Diagnose-Ergebnis lesen; sauber neu: „■ Trennen“ → Config erneut speichern |
+
+Von Hand auf dem Host debuggen:
+
+```bash
+pct exec <CT-ID> -- ls -l /dev/net/tun
+pct exec <CT-ID> -- wg show proton
+pct exec <CT-ID> -- journalctl -u wg-quick@proton -n 50 --no-pager
+```
 
 ### Als Gateway nutzen
 
@@ -166,7 +191,8 @@ API-Endpoints:
 | `/api/connect` | POST | `wg-quick up proton` (idempotent) |
 | `/api/disconnect` | POST | `wg-quick down proton` (idempotent) |
 | `/api/test` | POST | Public-IP-Test **durch** das Tunnel-Interface |
-| `/api/config` | POST | WireGuard-Config speichern (validiert, Auto-Reconnect) |
+| `/api/config` | POST | WireGuard-Config speichern (validiert, Auto-Start, Auto-Reconnect) |
+| `/api/diagnose` | POST | Tunnel-Kette prüfen (Config, TUN, Handshake, Endpoint, Log) mit konkretem Hinweis |
 | `/api/settings` | GET/POST | Kill Switch, DNS-Server, CIDR, Watchdog (baut Firewall neu) |
 | `/api/dnstest` | POST | Erreichbarkeitstest der konfigurierten DNS-Server (Port 53) |
 | `/api/stats` | GET | Traffic-Zähler aus der Forward-Chain |

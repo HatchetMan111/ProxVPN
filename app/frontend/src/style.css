@@ -393,3 +393,4 @@ details summary:hover { background: rgba(38, 46, 80, 0.5); }
   .login-form { flex-direction: column; }
   .panel-headline { flex-direction: column; align-items: flex-start; }
 }
+.card.wide { margin-top: 16px; }

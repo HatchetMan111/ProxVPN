@@ -232,14 +232,52 @@ EOF
 }
 
 verify_service() {
-  local i
-  for i in $(seq 1 10); do
+  local _i
+  for _i in $(seq 1 10); do
     if pct exec "$CT_ID" -- bash -ec "systemctl is-active proxvpn >/dev/null && curl -fsS -m 10 http://localhost:${WEB_PORT}/api/health >/dev/null" >/dev/null 2>&1; then
       return 0
     fi
     sleep 2
   done
   return 1
+}
+
+# WireGuard needs /dev/net/tun inside the (unprivileged) LXC. Without the
+# cgroup allow + bind mount in the LXC config, wg-quick up can never create
+# the interface - 'wg show' fails with 'No such device' and the UI shows
+# 'disconnected' no matter which config is saved. Append the two lines to
+# the host-side LXC config (idempotent); they take effect at CT start.
+ensure_tun_conf() {
+  local CONF="/etc/pve/lxc/${CT_ID}.conf"
+  [[ -f "$CONF" ]] || return 0
+  grep -q '10:200' "$CONF" || printf '\nlxc.cgroup2.devices.allow: c 10:200 rwm\n' >> "$CONF"
+  grep -q '/dev/net/tun' "$CONF" || printf 'lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file\n' >> "$CONF"
+}
+
+wait_ct_up() {
+  local _i
+  for _i in $(seq 1 30); do
+    if pct exec "$CT_ID" -- true >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# UPDATE path (CT already running): if the TUN device is missing, add the
+# passthrough lines and restart the CT once so they take effect.
+ensure_tun_device() {
+  if pct exec "$CT_ID" -- test -e /dev/net/tun >/dev/null 2>&1; then
+    return 0
+  fi
+  msg_info "/dev/net/tun missing in CT - adding LXC TUN passthrough (one CT restart follows)"
+  ensure_tun_conf
+  pct restart "$CT_ID" >/dev/null 2>&1 || { pct stop "$CT_ID" >/dev/null 2>&1 || true; pct start "$CT_ID" >/dev/null; }
+  if wait_ct_up; then
+    msg_ok "TUN device passthrough active (WireGuard can now create its interface)"
+  else
+    msg_error "CT ${CT_ID} did not come back after the TUN restart - check 'pct status ${CT_ID}'"
+    exit 1
+  fi
 }
 
 # Final summary box (install + update share it, so the run always ends the
@@ -266,7 +304,9 @@ print_summary() {
   echo -e "  ${YW}Next steps:${CL}"
   echo "    1. Open the Web UI → card 'WireGuard-Setup' → paste your ProtonVPN"
   echo "       WireGuard config (.conf, UDP 1194/51820 — not 443) → Save."
-  echo "    2. Click 'Verbinden', then 'Test' — the public IP must be a Proton IP."
+  echo "       The tunnel starts automatically after saving."
+  echo "    2. Check the Tunnel tile is green, then 'Test' — the public IP" 
+  echo "       must be a Proton IP. If not: 'Diagnose' button shows the cause."
   echo "    3. Point clients to ${CT_IP} as default gateway (or add a static"
   echo "       route on your router). The built-in 'Anleitung' card in the UI"
   echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
@@ -299,7 +339,7 @@ if [[ "$UPDATE" == "1" ]]; then
     set -e
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
     apt-get update -qq
-    apt-get install -y -qq curl ca-certificates python3 python3-venv >/dev/null
+    apt-get install -y -qq curl ca-certificates python3 python3-venv wireguard nftables python3-pip >/dev/null
     mkdir -p /opt/proxvpn
     wget -qO- "'"$REPO_TARBALL"'" | tar -xz -C /opt/proxvpn --strip-components=1
     test -f /opt/proxvpn/app/backend/main.py
@@ -315,6 +355,7 @@ if [[ "$UPDATE" == "1" ]]; then
   write_killswitch
   write_unit
   write_watchdog
+  ensure_tun_device
 
   # Auth bootstrap: keep an existing password, create one if the container
   # predates auth (otherwise the new backend would run with the UI wide open).
@@ -408,18 +449,20 @@ pct create "$CT_ID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
   --cores "$CORES" --memory "$RAM" --swap 512 \
   --rootfs "${ROOTFS_STORAGE}:${DISK}" \
   --net0 "$NET_STRING" \
-  --unprivileged 1 --features nesting=1 \
-  --onboot 1 --start 1 \
+  --unprivileged 1 --features nesting=1,keyctl=1 \
+  --onboot 1 \
   --tags "$TAGS" >/dev/null
-msg_ok "Container ${CT_ID} (${CT_NAME}) created and started"
+msg_ok "Container ${CT_ID} (${CT_NAME}) created"
 
-# Wait for container init (avoid pct exec race right after --start 1)
+# WireGuard needs /dev/net/tun: write the passthrough into the LXC config
+# BEFORE first start, otherwise wg-quick can never create its interface.
+ensure_tun_conf
+pct start "$CT_ID" >/dev/null
+msg_ok "Container ${CT_ID} (${CT_NAME}) started (TUN passthrough active)"
+
+# Wait for container init (avoid pct exec race right after start)
 msg_info "Waiting for container to finish booting"
-for i in $(seq 1 30); do
-  if pct exec "$CT_ID" -- true >/dev/null 2>&1; then break; fi
-  sleep 1
-  [[ $i -eq 30 ]] && { msg_error "Container did not become reachable within 30s."; exit 1; }
-done
+wait_ct_up || { msg_error "Container did not become reachable within 30s."; exit 1; }
 sleep 2
 msg_ok "Container is up"
 

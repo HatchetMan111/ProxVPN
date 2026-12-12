@@ -372,6 +372,14 @@ def health():
     return {"ok": True}
 
 
+def _wg_up() -> tuple[int, str, str]:
+    return _run([WG_QUICK, "up", WG_IF], timeout=45)
+
+
+def _wg_down() -> tuple[int, str, str]:
+    return _run([WG_QUICK, "down", WG_IF], timeout=45)
+
+
 @app.post("/api/connect")
 def connect():
     try:
@@ -382,7 +390,7 @@ def connect():
         raise HTTPException(400, "No WireGuard config found. Use 'Setup' in the Web UI first.")
     if _wg_status()["up"]:
         return {"ok": True, "already_up": True, **_wg_status()}
-    rc, out, err = _run([WG_QUICK, "up", WG_IF], timeout=45)
+    rc, out, err = _wg_up()
     if rc != 0:
         return JSONResponse(
             status_code=500,
@@ -399,7 +407,7 @@ def connect():
 def disconnect():
     if not _wg_status()["up"]:
         return {"ok": True, "already_down": True, **_wg_status()}
-    rc, out, err = _run([WG_QUICK, "down", WG_IF], timeout=45)
+    rc, out, err = _wg_down()
     if rc != 0:
         return JSONResponse(
             status_code=500,
@@ -486,12 +494,17 @@ def save_config(body: dict):
         _run(["systemctl", "enable", f"wg-quick@{WG_IF}"])
     except PermissionError as e:
         raise HTTPException(500, f"Cannot write {WG_CONF}: {e}")
+    # Bring the tunnel up with the just-saved config right away: saving the
+    # config used to leave a down tunnel down (only enabled for the next
+    # boot), and users saw 'disconnected' with a valid config in place.
     restarted = False
+    started = False
+    tunnel_error = None
     if was_up:
         # the running interface still uses the old config - bounce it so the
         # UI state matches what is actually saved
-        _run([WG_QUICK, "down", WG_IF], timeout=30)
-        rc, out, err = _run([WG_QUICK, "up", WG_IF], timeout=45)
+        _wg_down()
+        rc, out, err = _wg_up()
         if rc != 0:
             return JSONResponse(status_code=500, content={
                 "error": "Config saved, but restarting the tunnel failed",
@@ -499,7 +512,18 @@ def save_config(body: dict):
                 "status": _wg_status(),
             })
         restarted = True
-    return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True, "tunnel_restarted": restarted}
+    else:
+        rc, out, err = _wg_up()
+        if rc != 0:
+            tunnel_error = {
+                **_full_chain(rc, out, err, [WG_QUICK, "up", WG_IF]),
+                "hint": "Config is saved. Run the Diagnose button in the UI - it checks TUN device, endpoint DNS and the wg-quick log.",
+            }
+        else:
+            started = True
+    return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True,
+            "tunnel_restarted": restarted, "tunnel_started": started,
+            "tunnel_error": tunnel_error}
 
 
 @app.get("/api/settings")
@@ -610,6 +634,115 @@ def stats():
     if rc != 0:
         return {"ok": False, "error": err or "nft list failed", "counters": {}}
     return {"ok": True, "counters": _parse_counters(out)}
+
+
+def _endpoint_from_conf() -> str | None:
+    try:
+        text = WG_CONF.read_text()
+    except OSError:
+        return None
+    m = re.search(r"^Endpoint\s*=\s*(\S+)", text, re.MULTILINE)
+    if not m:
+        return None
+    value = m.group(1).strip()
+    if value.startswith("["):  # [ipv6]:port
+        end = value.find("]")
+        return value[1:end] if end > 0 else value
+    return value.rsplit(":", 1)[0] if ":" in value else value
+
+
+@app.post("/api/diagnose")
+def diagnose():
+    """Walk the whole tunnel chain and report the first weak link.
+
+    Each check is {name, ok: true|false|null, detail}; null = not decidable
+    in the current state. Plus the wg-quick journal tail and a hint that
+    names the concrete next step for the first failing check.
+    """
+    checks: list[dict] = []
+
+    def add(name: str, ok, detail: str) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+
+    try:
+        conf_size = WG_CONF.stat().st_size
+    except OSError:
+        conf_size = 0
+    add("WireGuard-Config vorhanden", conf_size > 0,
+        f"{conf_size} Bytes in {WG_CONF}" if conf_size > 0
+        else "Keine Config gefunden – im Setup unten einfügen und speichern.")
+
+    if conf_size > 0:
+        rc, _out, err = _run([WG_QUICK, "strip", str(WG_CONF)])
+        add("Config wird von wg-quick akzeptiert", rc == 0,
+            "wg-quick strip ok" if rc == 0 else f"wg-quick strip: {err} – Syntax/Keys in der Proton-Config prüfen.")
+    else:
+        add("Config wird von wg-quick akzeptiert", None, "keine Config zum Prüfen")
+
+    add("/dev/net/tun vorhanden (LXC-Gerät)", Path("/dev/net/tun").exists(),
+        "TUN-Device erreichbar" if Path("/dev/net/tun").exists()
+        else "FEHLT – ohne TUN kann wg-quick kein Interface erstellen. Auf dem Proxmox-Host UPDATE=1 ausführen (zieht den TUN-Passthrough nach) oder die LXC-Conf prüfen.")
+
+    st = _wg_status()
+    add("Tunnel-Interface aktiv", st["up"],
+        st["endpoint"] or "wg show proton ist leer – Interface existiert nicht.")
+    if st["up"]:
+        rc, out, _err = _run(["wg", "show", WG_IF, "latest-handshakes"])
+        try:
+            ts = int(out.splitlines()[0].split()[-1])
+            age = int(time.time() - ts) if ts > 0 else None
+        except (IndexError, ValueError):
+            age = None
+        if age is None:
+            add("Handshake frisch", False, "Noch nie ein Handshake – Endpoint/UDP prüfen (Proton-Port 51820 oder 1194?).")
+        else:
+            add("Handshake frisch", age < 300,
+                f"Letzter Handshake vor {age} s" + ("" if age < 300 else " – Peer nicht erreichbar? Endpoint-DNS/UDP/Firewall prüfen, ggf. PersistentKeepalive = 25 in der Config."))
+    else:
+        add("Handshake frisch", None, "prüfbar, sobald das Interface aktiv ist")
+
+    host = _endpoint_from_conf()
+    if host:
+        try:
+            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_UDP)
+            ip = infos[0][4][0] if infos else "?"
+            add("Endpoint auflösbar", True, f"{host} → {ip}")
+        except OSError as e:
+            add("Endpoint auflösbar", False, f"{host} nicht auflösbar ({e}) – die CT-DNS (vom Router per DHCP) muss Hostnamen vor dem Tunnelstart auflösen können.")
+    else:
+        add("Endpoint auflösbar", None, "kein Endpoint in der Config gefunden")
+
+    rc, out, err = _run(["systemctl", "is-enabled", f"wg-quick@{WG_IF}"])
+    add("Auto-Start nach Reboot aktiv", rc == 0 and out == "enabled",
+        out or err or "wg-quick@proton nicht enabled")
+
+    rc, out, _err = _run(["ip", "route", "show", "default"])
+    add("Default-Route über Tunnel", (WG_IF in out) if st["up"] else None,
+        out.splitlines()[0] if out else "keine Default-Route")
+
+    add("Kill-Switch-Firewall aktiv", st["killswitch_active"],
+        "Forward-Policy: drop ohne Tunnel" if st["killswitch_active"]
+        else "Forward-Policy offen – in den Firewall-Einstellungen prüfbar (gewollt, wenn Kill Switch aus).")
+
+    rc, out, err = _run(["journalctl", "-u", f"wg-quick@{WG_IF}", "-n", "30", "--no-pager"], timeout=15)
+
+    hint_map = [
+        ("WireGuard-Config vorhanden", "Zuerst eine Proton-WireGuard-Config im Setup einfügen und speichern (ganzer Dateiinhalt inkl. [Interface] und [Peer])."),
+        ("wird von wg-quick akzeptiert", "Die gespeicherte Config ist ungültig – Proton-Config neu herunterladen (UDP 1194/51820) und erneut einfügen."),
+        ("/dev/net/tun", "TUN-Device fehlt im LXC: Auf dem Proxmox-Host UPDATE=1 ausführen – der Installer trägt den TUN-Passthrough in die LXC-Conf ein und startet den CT einmal neu."),
+        ("Tunnel-Interface aktiv", "Interface nicht aktiv: '▶ Verbinden' drücken oder das wg-quick-Log unten lesen – dort steht die genaue Fehlermeldung von wg-quick."),
+        ("Handshake frisch", "Interface da, aber kein frischer Handshake: falscher Server/Port oder UDP blockiert. Config mit anderem Proton-Server neu erzeugen (UDP 1194 statt 51820 probieren)."),
+        ("Endpoint auflösbar", "CT kann den Proton-Hostnamen nicht auflösen – DNS im CT prüfen (muss vom Router per DHCP kommen, bevor der Tunnel steht)."),
+        ("Auto-Start nach Reboot", "wg-quick@proton ist nicht enabled – Config einmal speichern, dann aktiviert die UI den Auto-Start."),
+    ]
+    hint = "Alle Prüfpunkte ok – Tunnel sollte laufen. Bleibt es getrennt, steht die Ursache im Log unten."
+    for name_part, text in hint_map:
+        failed = next((c for c in checks if name_part in c["name"] and c["ok"] is False), None)
+        if failed:
+            hint = text
+            break
+
+    return {"ok": True, "checks": checks, "journal": out or err, "hint": hint, "status": st}
 
 
 @app.get("/api/logs")

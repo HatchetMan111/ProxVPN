@@ -35,6 +35,9 @@ grep -q 'Schnellstart' "$REPO/app/frontend/src/App.jsx" && ok "quick-start steps
 grep -q 'LC_ALL=C.UTF-8' "$REPO/install/proxvpn.sh" && ok "installer sets C.UTF-8 locale in CT" || bad "installer sets C.UTF-8 locale in CT"
 grep -q 'print_summary' "$REPO/install/proxvpn.sh" && ok "installer summary box present" || bad "installer summary box present"
 grep -q 'PROXVPN_NO_IPV6' "$REPO/install/proxvpn.sh" && ok "NO_IPV6 wired through unit+regen" || bad "NO_IPV6 wired through unit+regen"
+grep -q 'nesting=1,keyctl=1' "$REPO/install/proxvpn.sh" && ok "keyctl feature set" || bad "keyctl feature set"
+grep -q '10:200' "$REPO/install/proxvpn.sh" && ok "TUN cgroup passthrough present" || bad "TUN cgroup passthrough present"
+grep -q 'ensure_tun_device' "$REPO/install/proxvpn.sh" && ok "UPDATE retrofits TUN device" || bad "UPDATE retrofits TUN device"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
@@ -142,6 +145,7 @@ ck("test marks via=tunnel", t["public"]["via"] == "tunnel")
 
 r = c.post("/api/config", json={"config": "nope"}); ck("bad config rejected 400", r.status_code == 400)
 r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = first\n[Peer]\nPublicKey = y"}); ck("good config accepted", r.status_code == 200)
+ck("config save restarts running tunnel", r.json().get("tunnel_restarted") is True)
 pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).touch()
 r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = SECOND-broken\n[Peer]\nPublicKey = z"})
 ck("broken config rejected 400", r.status_code == 400)
@@ -160,6 +164,7 @@ ck("SPA / served without token", r.status_code == 200 and "text/html" in r.heade
 r = c2.get("/api/auth")
 ck("auth probe open without token", r.status_code == 200 and r.json()["auth_enabled"] is True)
 ck("health still open", c2.get("/api/health").status_code == 200)
+ck("diagnose blocked without token", c2.post("/api/diagnose").status_code == 401)
 ck("login wrong pw 401", c2.post("/api/login", json={"password": "x"}).status_code == 401)
 r = c2.post("/api/login", json={"password": "secret123"})
 ck("login ok", r.status_code == 200 and r.json().get("token"))
@@ -242,6 +247,16 @@ import subprocess as sp
 env = {k: v for k, v in os.environ.items()}
 pr = sp.run([sys.executable, sys.argv[1] + "/main.py", "regen"], capture_output=True, text=True, env=env)
 ck("main.py regen exit 0", pr.returncode == 0 and '"ok": true' in pr.stdout)
+
+# --- auto-start on config save while tunnel is down + diagnose ---
+os.environ["MOCK_WG_UP"] = "/nonexistent"
+r = c2.post("/api/config", headers=H3, json={"config": "[Interface]\nPrivateKey = auto\n[Peer]\nPublicKey = y\nEndpoint = example.invalid:51820"})
+ck("config save auto-starts tunnel when down", r.status_code == 200 and r.json().get("tunnel_started") is True)
+r = c2.post("/api/diagnose", headers=H3)
+names = [c["name"] for c in r.json()["checks"]] if r.status_code == 200 else []
+ck("diagnose returns check chain", r.status_code == 200 and "WireGuard-Config vorhanden" in names and "/dev/net/tun vorhanden (LXC-Gerät)" in names)
+ck("diagnose config check ok", r.json()["checks"][0]["ok"] is True)
+ck("diagnose includes journal+hint", isinstance(r.json()["journal"], str) and bool(r.json()["hint"]))
 
 # --- tunnel down path ---
 import os; os.environ["MOCK_WG_UP"] = "/nonexistent"

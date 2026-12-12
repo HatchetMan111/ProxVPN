@@ -220,6 +220,7 @@ export default function App() {
   const [settingsError, setSettingsError] = useState(false)
   const [stats, setStats] = useState(null)
   const [dnsTest, setDnsTest] = useState(null)
+  const [diagnose, setDiagnose] = useState(null)
 
   const toast = useCallback((msg, type = 'ok') => {
     const id = ++toastSeq.current
@@ -300,15 +301,43 @@ export default function App() {
   const saveConf = async () => {
     setBusy('config')
     setError(null)
+    setDiagnose(null)
     try {
-      await api('config', { method: 'POST', body: JSON.stringify({ config: conf }) })
+      const r = await api('config', { method: 'POST', body: JSON.stringify({ config: conf }) })
       setShowSetup(false)
       setConf('')
-      toast('WireGuard-Config gespeichert – Auto-Reconnect aktiv')
+      if (r.tunnel_error) {
+        setError({
+          detail:
+            'Config gespeichert, aber der Tunnel konnte nicht gestartet werden:\n' +
+            (r.tunnel_error.stderr || r.tunnel_error.stdout || 'wg-quick up fehlgeschlagen') +
+            '\n\nTipp: Oben „🔍 Diagnose" drücken – sie zeigt die genaue Ursache (TUN-Device, Endpoint, Log).',
+        })
+        toast('Config gespeichert, Tunnel-Start fehlgeschlagen', 'bad')
+      } else if (r.tunnel_started || r.tunnel_restarted) {
+        toast('WireGuard-Config gespeichert – Tunnel läuft')
+      } else {
+        toast('WireGuard-Config gespeichert – Auto-Reconnect aktiv')
+      }
       await refresh()
     } catch (e) {
       setError(e)
       toast('Config wurde abgelehnt', 'bad')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const runDiagnose = async () => {
+    setBusy('diagnose')
+    setError(null)
+    try {
+      const r = await api('diagnose', { method: 'POST' })
+      setDiagnose(r)
+      toast('Diagnose fertig')
+    } catch (e) {
+      setError(e)
+      toast('Diagnose fehlgeschlagen', 'bad')
     } finally {
       setBusy(null)
     }
@@ -457,6 +486,9 @@ export default function App() {
               <button className="btn" disabled={busy !== null} onClick={runTest}>
                 {busy === 'test' ? <span className="spin" /> : '🧪 Test'}
               </button>
+              <button className="btn ghost" disabled={busy !== null} onClick={runDiagnose}>
+                {busy === 'diagnose' ? <span className="spin" /> : '🔍 Diagnose'}
+              </button>
             </div>
           </div>
           <NetworkMap up={up} kill={kill} unconfigured={unconfigured} loading={loading} />
@@ -507,6 +539,22 @@ export default function App() {
           />
         </div>
       </div>
+
+      {diagnose && (
+        <Card wide title="Tunnel-Diagnose" icon="🔍" accent={(diagnose.checks || []).some((c) => c.ok === false)}>
+          <p className="sub">{diagnose.hint}</p>
+          <div className="dnstest">
+            {(diagnose.checks || []).map((c) => (
+              <div key={c.name} className={'dnstest-row ' + (c.ok ? 'ok' : c.ok === false ? 'bad' : '')}>
+                <Led tone={c.ok ? 'ok' : c.ok === false ? 'bad' : 'warn'} />
+                <span>{c.name}</span>
+                <span className="dim">{c.detail}</span>
+              </div>
+            ))}
+          </div>
+          {diagnose.journal && <pre className="logs term">{diagnose.journal}</pre>}
+        </Card>
+      )}
 
       <div className="grid">
         {/* ===== firewall ===== */}
@@ -625,7 +673,8 @@ export default function App() {
         <Card title="WireGuard-Setup" icon="⚙️" accent={unconfigured}>
           <p className="sub">
             ProtonVPN → Downloads → WireGuard-Config (.conf) kopieren und hier einfügen. Landet als
-            <code>/etc/wireguard/proton.conf</code> (Rechte 600, validiert, Auto-Reconnect nach Reboot).
+            <code>/etc/wireguard/proton.conf</code> (Rechte 600, validiert). Nach dem Speichern
+            startet der Tunnel automatisch; schlägt das fehl, zeigt „🔍 Diagnose" oben die Ursache.
           </p>
           {showSetup ? (
             <>
@@ -676,12 +725,14 @@ export default function App() {
             <li>
               <strong>Hier einfügen:</strong> Karte „WireGuard-Setup“ unten → Config einfügen →
               „💾 Speichern“. Die Config landet als <code>/etc/wireguard/proton.conf</code> im
-              Container (Rechte 600, wird validiert).
+              Container (Rechte 600, wird validiert) und der Tunnel startet
+              <strong>sofort automatisch</strong>.
             </li>
             <li>
-              <strong>Verbinden und prüfen:</strong> „▶ Verbinden“ oben → LED „Tunnel“ grün →
-              „🧪 Test“ drücken. Bei „Öffentliche IP“ muss jetzt eine <em>ProtonVPN</em>-IP stehen,
-              nicht deine Heim-IP.
+              <strong>Prüfen:</strong> LED „Tunnel“ oben muss grün sein (läuft er nicht, „🔍
+              Diagnose“ drücken – sie zeigt die Ursache in Klartext). Dann „🧪 Test“ drücken.
+              Bei „Öffentliche IP“ muss jetzt eine <em>ProtonVPN</em>-IP stehen, nicht deine Heim-IP.
+              Manuell steuern geht jederzeit über „▶ Verbinden“ / „■ Trennen“.
             </li>
             <li>
               <strong>Clients umstellen:</strong> Bei den Geräten, die über das VPN sollen, die
