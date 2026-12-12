@@ -339,7 +339,7 @@ if [[ "$UPDATE" == "1" ]]; then
     set -e
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
     apt-get update -qq
-    apt-get install -y -qq curl ca-certificates python3 python3-venv wireguard nftables python3-pip >/dev/null
+    apt-get install -y -qq curl ca-certificates python3 python3-venv wireguard nftables python3-pip resolvconf >/dev/null
     mkdir -p /opt/proxvpn
     wget -qO- "'"$REPO_TARBALL"'" | tar -xz -C /opt/proxvpn --strip-components=1
     test -f /opt/proxvpn/app/backend/main.py
@@ -474,7 +474,7 @@ pct exec "$CT_ID" -- bash -ec '
   export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
   apt-get update -qq
   apt-get install -y -qq wireguard nftables python3 python3-venv python3-pip \
-    curl wget ca-certificates >/dev/null
+    curl wget ca-certificates resolvconf >/dev/null
 '
 msg_ok "Base packages installed"
 

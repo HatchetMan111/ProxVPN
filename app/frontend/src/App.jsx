@@ -304,8 +304,10 @@ export default function App() {
     setDiagnose(null)
     try {
       const r = await api('config', { method: 'POST', body: JSON.stringify({ config: conf }) })
-      setShowSetup(false)
-      setConf('')
+      if (!r.tunnel_error) {
+        setShowSetup(false)
+        setConf('')
+      }
       if (r.tunnel_error) {
         setError({
           detail:
@@ -315,7 +317,7 @@ export default function App() {
         })
         toast('Config gespeichert, Tunnel-Start fehlgeschlagen', 'bad')
       } else if (r.tunnel_started || r.tunnel_restarted) {
-        toast('WireGuard-Config gespeichert – Tunnel läuft')
+        toast(r.config_adjusted ? 'Config gespeichert (IPv6-Route angepasst) – Tunnel läuft' : 'WireGuard-Config gespeichert – Tunnel läuft')
       } else {
         toast('WireGuard-Config gespeichert – Auto-Reconnect aktiv')
       }
@@ -799,6 +801,13 @@ export default function App() {
         <details>
           <summary>🔧 Fehlersuche</summary>
           <ol className="steps">
+            <li>
+              <strong>Tunnel bleibt „getrennt“ trotz gespeicherter Config:</strong> Oben
+              „🔍 Diagnose“ drücken – sie zeigt die genaue Ursache (fehlendes TUN-Device,
+              falscher Proton-Port, Endpoint nicht auflösbar …) samt wg-quick-Log. Am
+              häufigsten: Auf dem Host einmal <code>UPDATE=1</code> ausführen (zieht
+              TUN-Passthrough + resolvconf nach), danach die Config erneut speichern.
+            </li>
             <li>
               <strong>Clients haben kein Internet, Tunnel getrennt:</strong> Das ist der Kill
               Switch (by design). Entweder „▶ Verbinden“ oder in der Firewall-Karte den Kill

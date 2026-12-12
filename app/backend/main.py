@@ -465,13 +465,39 @@ def test():
     }
 
 
+def _has_global_ipv6() -> bool:
+    rc, out, _err = _run(["ip", "-6", "-o", "addr", "show", "scope", "global"])
+    return rc == 0 and bool(out.strip())
+
+
+def _sanitize_allowed_ips(conf: str) -> tuple[str, str | None]:
+    """Proton configs carry '::/0' in AllowedIPs. On IPv4-only containers
+    wg-quick up dies trying to add that IPv6 default route ('rtnetlink:
+    Cannot add'), so drop the v6 catch-all when there is no global IPv6.
+    Returns (config, note-or-None)."""
+    if "::/0" not in conf or _has_global_ipv6():
+        return conf, None
+    cleaned = re.sub(r"::/0,\s*", "", conf)
+    cleaned = re.sub(r",\s*::/0", "", cleaned)
+    cleaned = cleaned.replace("::/0", "")
+    if "0.0.0.0/0" not in cleaned:
+        return conf, None  # would leave AllowedIPs empty - keep original
+    return cleaned, "IPv6-Catch-all (::/0) aus AllowedIPs entfernt, weil der Container keine globale IPv6-Adresse hat (IPv4-only-LAN)."
+
+
 @app.post("/api/config")
 def save_config(body: dict):
-    conf = body.get("config", "").strip()
+    raw = body.get("config", "")
+    # Proton .conf files copied on Windows often carry CRLF endings and/or a
+    # BOM - wg-quick strip rejects keys with a trailing \r, which made the
+    # save fail although the pasted config was perfectly fine.
+    conf = ("" if raw is None else str(raw))
+    conf = conf.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
     if not conf or "[Interface]" not in conf or "[Peer]" not in conf:
         raise HTTPException(400, "Config does not look like a WireGuard config ([Interface]/[Peer] missing).")
     if "PrivateKey" not in conf:
         raise HTTPException(400, "Config has no PrivateKey.")
+    conf, config_adjusted = _sanitize_allowed_ips(conf)
     try:
         previous = WG_CONF.read_text() if WG_CONF.exists() and WG_CONF.stat().st_size > 0 else None
     except OSError:
@@ -523,7 +549,7 @@ def save_config(body: dict):
             started = True
     return {"ok": True, "saved": str(WG_CONF), "auto_reconnect": True,
             "tunnel_restarted": restarted, "tunnel_started": started,
-            "tunnel_error": tunnel_error}
+            "tunnel_error": tunnel_error, "config_adjusted": config_adjusted}
 
 
 @app.get("/api/settings")
@@ -736,11 +762,17 @@ def diagnose():
         ("Auto-Start nach Reboot", "wg-quick@proton ist nicht enabled – Config einmal speichern, dann aktiviert die UI den Auto-Start."),
     ]
     hint = "Alle Prüfpunkte ok – Tunnel sollte laufen. Bleibt es getrennt, steht die Ursache im Log unten."
-    for name_part, text in hint_map:
-        failed = next((c for c in checks if name_part in c["name"] and c["ok"] is False), None)
-        if failed:
-            hint = text
-            break
+    journal_lower = (out or err or "").lower()
+    if "resolvconf" in journal_lower:
+        hint = "wg-quick scheitert an fehlendem resolvconf (die Proton-Config setzt DNS = …). Auf dem Host UPDATE=1 ausführen – der Installer installiert resolvconf nach."
+    elif "cannot add" in journal_lower or "rtnetlink" in journal_lower:
+        hint = "wg-quick konnte eine Route nicht setzen (meist ::/0 aus den Proton-AllowedIPs auf IPv4-only-LAN). Config erneut speichern – die UI entfernt ::/0 dann automatisch, wenn der Container keine globale IPv6 hat."
+    if hint.startswith("Alle Prüfpunkte"):
+        for name_part, text in hint_map:
+            failed = next((c for c in checks if name_part in c["name"] and c["ok"] is False), None)
+            if failed:
+                hint = text
+                break
 
     return {"ok": True, "checks": checks, "journal": out or err, "hint": hint, "status": st}
 

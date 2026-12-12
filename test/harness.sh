@@ -38,6 +38,7 @@ grep -q 'PROXVPN_NO_IPV6' "$REPO/install/proxvpn.sh" && ok "NO_IPV6 wired throug
 grep -q 'nesting=1,keyctl=1' "$REPO/install/proxvpn.sh" && ok "keyctl feature set" || bad "keyctl feature set"
 grep -q '10:200' "$REPO/install/proxvpn.sh" && ok "TUN cgroup passthrough present" || bad "TUN cgroup passthrough present"
 grep -q 'ensure_tun_device' "$REPO/install/proxvpn.sh" && ok "UPDATE retrofits TUN device" || bad "UPDATE retrofits TUN device"
+grep -q 'resolvconf' "$REPO/install/proxvpn.sh" && ok "resolvconf installed (Proton DNS directive)" || bad "resolvconf installed"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
@@ -90,6 +91,7 @@ exit 0
 EOF
 cat > "$TMP/bin/ip" <<'EOF'
 #!/bin/bash
+if [[ "$1" == "-6" ]]; then exit 0; fi  # simulate IPv4-only container
 echo '2: eth0    inet 10.120.1.135/24 brd 10.120.1.255 scope global eth0'
 EOF
 cat > "$TMP/bin/wg-quick" <<'EOF'
@@ -151,6 +153,12 @@ r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = SECOND-brok
 ck("broken config rejected 400", r.status_code == 400)
 ck("previous good config restored", "PrivateKey = first" in pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text())
 pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).unlink()
+
+# Windows-pasted Proton config: BOM + CRLF must be normalized before strip
+r = c.post("/api/config", json={"config": "\ufeff[Interface]\r\nPrivateKey = crlfkey\r\n[Peer]\r\nPublicKey = y\r\nEndpoint = example.invalid:51820\r\n"})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("CRLF/BOM config accepted", r.status_code == 200)
+ck("CRLF normalized to LF", "\r" not in saved and saved.startswith("[Interface]"))
 
 r = c.post("/api/connect"); ck("connect ok", r.status_code == 200 and r.json()["ok"])
 r = c.post("/api/disconnect"); ck("disconnect ok", r.status_code == 200)
@@ -252,6 +260,12 @@ ck("main.py regen exit 0", pr.returncode == 0 and '"ok": true' in pr.stdout)
 os.environ["MOCK_WG_UP"] = "/nonexistent"
 r = c2.post("/api/config", headers=H3, json={"config": "[Interface]\nPrivateKey = auto\n[Peer]\nPublicKey = y\nEndpoint = example.invalid:51820"})
 ck("config save auto-starts tunnel when down", r.status_code == 200 and r.json().get("tunnel_started") is True)
+
+# Proton ::/0 on IPv4-only container: sanitized, tunnel still starts
+r = c2.post("/api/config", headers=H3, json={"config": "[Interface]\nPrivateKey = v6test\n[Peer]\nPublicKey = y\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = example.invalid:51820"})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("::/0 sanitized on IPv4-only CT", r.status_code == 200 and "::/0" not in saved and "0.0.0.0/0" in saved)
+ck("sanitize reported to UI", bool(r.json().get("config_adjusted")))
 r = c2.post("/api/diagnose", headers=H3)
 names = [c["name"] for c in r.json()["checks"]] if r.status_code == 200 else []
 ck("diagnose returns check chain", r.status_code == 200 and "WireGuard-Config vorhanden" in names and "/dev/net/tun vorhanden (LXC-Gerät)" in names)
