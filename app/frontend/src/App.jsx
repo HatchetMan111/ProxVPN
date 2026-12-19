@@ -20,8 +20,6 @@ const api = (path, opts = {}) => {
   })
 }
 
-let toastSeq = 0
-
 /* ---------- small building blocks ---------- */
 
 function Card({ title, icon, children, accent, wide, right }) {
@@ -175,8 +173,8 @@ function Login({ onDone }) {
       </header>
       <div className="card login-card">
         <p className="sub">
-          Das Passwort wurde bei der Installation im Proxmox-Log ausgegeben
-          („Web UI password“). Es steht in <code>/etc/proxvpn/auth.json</code> im Container.
+          Das Passwort steht am Ende der Installations-Summary („Password“) im
+          Proxmox-Log und in <code>/etc/proxvpn/auth.json</code> im Container.
         </p>
         <form onSubmit={submit} className="login-form">
           <input
@@ -223,7 +221,7 @@ export default function App() {
   const [diagnose, setDiagnose] = useState(null)
 
   const toast = useCallback((msg, type = 'ok') => {
-    const id = ++toastSeq.current
+    const id = ++toastId.current
     setToasts((t) => [...t, { id, msg, type }])
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200)
   }, [])

@@ -798,7 +798,8 @@ def diagnose():
 
     st = _wg_status()
     add("Tunnel-Interface aktiv", st["up"],
-        st["endpoint"] or "wg show proton ist leer – Interface existiert nicht.")
+        st["endpoint"] or ("wg show proton ist leer – Interface existiert nicht." if not st["up"]
+                           else "Interface aktiv, aber kein Peer in wg show proton – Config prüfen."))
     if st["up"]:
         rc, out, _err = _run(["wg", "show", WG_IF, "latest-handshakes"])
         try:
@@ -829,9 +830,15 @@ def diagnose():
     add("Auto-Start nach Reboot aktiv", rc == 0 and out == "enabled",
         out or err or "wg-quick@proton nicht enabled")
 
-    rc, out, _err = _run(["ip", "route", "show", "default"])
-    add("Default-Route über Tunnel", (WG_IF in out) if st["up"] else None,
-        out.splitlines()[0] if out else "keine Default-Route")
+    # wg-quick Table=auto installs a policy route (fwmark rule + table 51820),
+    # so the main table keeps its eth0 default route while traffic still uses
+    # the tunnel. Check the full route table, not just the main table.
+    rc, routes_out, _err = _run(["ip", "-4", "route", "show", "table", "all"])
+    route_lines = [line.strip() for line in routes_out.splitlines() if line.strip()]
+    tunnel_default = next((line for line in route_lines
+                           if line.startswith("default") and f"dev {WG_IF}" in line), None)
+    add("Default-Route über Tunnel", (tunnel_default is not None) if st["up"] else None,
+        tunnel_default or (route_lines[0] if route_lines else "keine Default-Route"))
 
     add("Kill-Switch-Firewall aktiv", st["killswitch_active"],
         "Forward-Policy: drop ohne Tunnel" if st["killswitch_active"]

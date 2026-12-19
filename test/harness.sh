@@ -31,6 +31,7 @@ grep -q 'write_settings_file' "$REPO/install/proxvpn.sh" && ok "settings.json bo
 grep -q 'python3 - "$1" "$2" "$3" "$4" "$5" "$6"' "$REPO/install/proxvpn.sh" && ok "settings heredoc gets all six args" || bad "settings heredoc arg list"
 test -f "$REPO/app/backend/static/index.html" && ok "dist committed" || bad "dist committed"
 grep -q 'proxvpn_token' "$REPO/app/frontend/src/App.jsx" && ok "frontend login gate present" || bad "frontend login gate present"
+grep -q 'toastId.current' "$REPO/app/frontend/src/App.jsx" && ! grep -q 'toastSeq' "$REPO/app/frontend/src/App.jsx" && ok "toast id uses ref (no number.current crash)" || bad "toast ref usage"
 grep -q 'AdGuard / Pi-hole einbinden' "$REPO/app/frontend/src/App.jsx" && ok "embedded setup guide present" || bad "embedded setup guide present"
 grep -q 'Schnellstart' "$REPO/app/frontend/src/App.jsx" && ok "quick-start steps present" || bad "quick-start steps present"
 grep -q 'LC_ALL=C.UTF-8' "$REPO/install/proxvpn.sh" && ok "installer sets C.UTF-8 locale in CT" || bad "installer sets C.UTF-8 locale in CT"
@@ -107,6 +108,11 @@ EOF
 cat > "$TMP/bin/ip" <<'EOF'
 #!/bin/bash
 if [[ "$1" == "-6" ]]; then exit 0; fi  # simulate IPv4-only container
+if [[ "$*" == *"route show"* ]]; then
+  echo "default via 10.120.1.1 dev eth0"
+  [[ -f "$MOCK_WG_UP" ]] && echo "default dev proton table 51820 scope link"
+  exit 0
+fi
 echo '2: eth0    inet 10.120.1.135/24 brd 10.120.1.255 scope global eth0'
 EOF
 cat > "$TMP/bin/wg-quick" <<'EOF'
@@ -293,6 +299,7 @@ pr = sp.run([sys.executable, sys.argv[1] + "/main.py", "regen"], capture_output=
 ck("main.py regen exit 0", pr.returncode == 0 and '"ok": true' in pr.stdout)
 
 # --- auto-start on config save while tunnel is down + diagnose ---
+WG_UP_REAL = os.environ["MOCK_WG_UP"]
 os.environ["MOCK_WG_UP"] = "/nonexistent"
 r = c2.post("/api/config", headers=H3, json={"config": "[Interface]\nPrivateKey = auto\n[Peer]\nPublicKey = y\nEndpoint = example.invalid:51820"})
 ck("config save auto-starts tunnel when down", r.status_code == 200 and r.json().get("tunnel_started") is True)
@@ -317,6 +324,12 @@ names = [c["name"] for c in r.json()["checks"]] if r.status_code == 200 else []
 ck("diagnose returns check chain", r.status_code == 200 and "WireGuard-Config vorhanden" in names and "/dev/net/tun vorhanden (LXC-Gerät)" in names)
 ck("diagnose config check ok", r.json()["checks"][0]["ok"] is True)
 ck("diagnose includes journal+hint", isinstance(r.json()["journal"], str) and bool(r.json()["hint"]))
+# tunnel up: wg-quick policy route (table 51820) must count as tunnel default route
+os.environ["MOCK_WG_UP"] = WG_UP_REAL
+r = c2.post("/api/diagnose", headers=H3)
+route_chk = next((c for c in r.json()["checks"] if c["name"] == "Default-Route über Tunnel"), {})
+ck("diagnose sees policy route via tunnel", route_chk.get("ok") is True and "proton" in route_chk.get("detail", ""))
+os.environ["MOCK_WG_UP"] = "/nonexistent"
 
 # --- tunnel down path ---
 import os; os.environ["MOCK_WG_UP"] = "/nonexistent"
