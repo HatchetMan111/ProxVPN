@@ -43,6 +43,7 @@ grep -q 'ensure_tun_device' "$REPO/install/proxvpn.sh" && ok "UPDATE retrofits T
 grep -q 'export LC_ALL="${LC_ALL:-C.UTF-8}"' "$REPO/install/proxvpn.sh" && ok "installer sets clean host locale (no Perl warnings)" || bad "installer sets clean host locale"
 grep -q 'resolvconf' "$REPO/install/proxvpn.sh" && ok "resolvconf installed (Proton DNS directive)" || bad "resolvconf installed"
 grep -q 'fetch_app_sources' "$REPO/install/proxvpn.sh" && ok "tarball fetch shared helper" || bad "tarball fetch shared helper"
+grep -q '! -name venv' "$REPO/install/proxvpn.sh" && ok "UPDATE replaces app tree cleanly (keeps venv)" || bad "app tree cleanup present"
 grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified before extract" || bad "tarball integrity verified before extract"
 grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct logs" || ok "catch avoids invalid pct logs"
 grep -q 'remove_tun_conf_lines' "$REPO/install/proxvpn.sh" && ok "TUN passthrough rollback present" || bad "TUN passthrough rollback present"

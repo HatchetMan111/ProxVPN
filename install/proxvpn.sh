@@ -141,6 +141,9 @@ fetch_app_sources() {
       echo "ERROR: app sources incomplete in tarball" >&2; exit 1; }
     test -f /tmp/proxvpn-stage/app/backend/static/index.html || {
       echo "ERROR: bundled frontend (app/backend/static) missing in tarball" >&2; exit 1; }
+    # Replace the app tree cleanly (old hashed JS/CSS must not pile up on
+    # UPDATE) but keep the Python venv so only requirements are reinstalled.
+    find /opt/proxvpn -mindepth 1 -maxdepth 1 ! -name venv -exec rm -rf -- {} +
     cp -a /tmp/proxvpn-stage/. /opt/proxvpn/
     rm -rf /tmp/proxvpn-stage /tmp/proxvpn.tar.gz
   '
