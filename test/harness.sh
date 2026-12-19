@@ -28,6 +28,7 @@ grep -q 'PROXVPN_WEB_PORT' "$REPO/install/proxvpn.sh" && ok "unit exports PROXVP
 grep -q 'main.py regen' "$REPO/install/proxvpn.sh" && ok "installer regenerates firewall via backend" || bad "installer regenerates firewall via backend"
 grep -q 'proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer installed" || bad "watchdog timer installed"
 grep -q 'write_settings_file' "$REPO/install/proxvpn.sh" && ok "settings.json bootstrap present" || bad "settings.json bootstrap present"
+grep -q 'python3 - "$1" "$2" "$3" "$4" "$5" "$6"' "$REPO/install/proxvpn.sh" && ok "settings heredoc gets all six args" || bad "settings heredoc arg list"
 test -f "$REPO/app/backend/static/index.html" && ok "dist committed" || bad "dist committed"
 grep -q 'proxvpn_token' "$REPO/app/frontend/src/App.jsx" && ok "frontend login gate present" || bad "frontend login gate present"
 grep -q 'AdGuard / Pi-hole einbinden' "$REPO/app/frontend/src/App.jsx" && ok "embedded setup guide present" || bad "embedded setup guide present"

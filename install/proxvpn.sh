@@ -198,7 +198,7 @@ write_settings_file() {
   pct exec "$CT_ID" -- bash -ec '
     set -e
     mkdir -p /etc/proxvpn
-    python3 - "$1" "$2" "$3" "$4" <<PYEOF
+    python3 - "$1" "$2" "$3" "$4" "$5" "$6" <<PYEOF
 import json, pathlib, sys
 p = pathlib.Path("/etc/proxvpn/settings.json")
 existing = {}
