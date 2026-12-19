@@ -38,6 +38,7 @@ grep -q 'PROXVPN_NO_IPV6' "$REPO/install/proxvpn.sh" && ok "NO_IPV6 wired throug
 grep -q 'nesting=1,keyctl=1' "$REPO/install/proxvpn.sh" && ok "keyctl feature set" || bad "keyctl feature set"
 grep -q '10:200' "$REPO/install/proxvpn.sh" && ok "TUN cgroup passthrough present" || bad "TUN cgroup passthrough present"
 grep -q 'ensure_tun_device' "$REPO/install/proxvpn.sh" && ok "UPDATE retrofits TUN device" || bad "UPDATE retrofits TUN device"
+grep -q 'export LC_ALL="${LC_ALL:-C.UTF-8}"' "$REPO/install/proxvpn.sh" && ok "installer sets clean host locale (no Perl warnings)" || bad "installer sets clean host locale"
 grep -q 'resolvconf' "$REPO/install/proxvpn.sh" && ok "resolvconf installed (Proton DNS directive)" || bad "resolvconf installed"
 grep -q 'fetch_app_sources' "$REPO/install/proxvpn.sh" && ok "tarball fetch shared helper" || bad "tarball fetch shared helper"
 grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified before extract" || bad "tarball integrity verified before extract"

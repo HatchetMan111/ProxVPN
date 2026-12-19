@@ -27,6 +27,12 @@
 
 set -euo pipefail
 
+# Proxmox ships Perl tools (pct/pvesh) that warn loudly when the login shell
+# has a broken locale (e.g. LC_CTYPE=de_DE.UTF-8 without that locale installed).
+# A deterministic UTF-8 locale keeps installer output clean and grep/sort stable.
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+export LANG="${LANG:-C.UTF-8}"
+
 # ----------------------- VARIABLES -----------------------
 APP="proxvpn"
 APP_OWNER="HatchetMan111"
