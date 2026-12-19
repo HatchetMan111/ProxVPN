@@ -450,6 +450,16 @@ def test():
     # unbound curl uses the tunnel policy route and would report the tunnel
     # IP as the direct one.
     rc, direct, err = _run(["curl", "-fsS", "-m", "8", "--interface", "eth0", "https://api.ipify.org"], timeout=12)
+    dns_failed = bool(probes) and all(
+        "resolv" in (p.get("error") or "").lower() or "resolve" in (p.get("error") or "").lower()
+        for p in probes
+    )
+    if via_tunnel:
+        verdict = "traffic leaves through the tunnel"
+    elif dns_failed:
+        verdict = "DNS resolution failed - system /etc/resolv.conf is unreachable (tunnel handshake may be fine)"
+    else:
+        verdict = "no answer through the tunnel - tunnel down or peer unreachable"
     return {
         "tunnel_up": st["up"],
         "killswitch_active": st["killswitch_active"],
@@ -461,11 +471,7 @@ def test():
             "direct_ip": direct if rc == 0 else None,
             "direct_error": None if rc == 0 else (err or f"exit {rc}"),
         },
-        "verdict": (
-            "traffic leaves through the tunnel"
-            if via_tunnel
-            else "no answer through the tunnel - tunnel down or peer unreachable"
-        ),
+        "verdict": verdict,
     }
 
 
@@ -499,6 +505,26 @@ def _sanitize_ipv6_entries(conf: str) -> tuple[str, str | None]:
     note = ("IPv6-Einträge aus " + ", ".join(adjusted_keys) +
             " entfernt, weil der Container keine globale IPv6-Adresse hat (IPv4-only-LAN).")
     return "\n".join(out_lines), note
+
+
+def _ensure_mtu(conf: str) -> tuple[str, str | None]:
+    """Proton configs usually omit MTU; wg-quick then picks 1420. On paths
+    with a lower outer MTU (common for LXC behind PPPoE/VPN/NAT) large TLS
+    packets blackhole: handshake, ping and DNS work, HTTPS hangs. 1280 is the
+    IPv4/IPv6 minimum MTU and works everywhere; an explicit MTU is kept."""
+    if re.search(r"^\s*MTU\s*=", conf, re.MULTILINE | re.IGNORECASE):
+        return conf, None
+    out: list[str] = []
+    inserted = False
+    for line in conf.splitlines():
+        out.append(line)
+        if not inserted and re.match(r"^\s*\[Interface\]\s*$", line, re.IGNORECASE):
+            out.append("MTU = 1280")
+            inserted = True
+    if not inserted:
+        return conf, None
+    note = "MTU = 1280 ergänzt (Config ohne MTU; verhindert Timeouts großer TLS-Pakete auf Strecken mit kleinerem Path-MTU)."
+    return "\n".join(out), note
 
 
 _WG_KNOWN_KEYS = {
@@ -570,6 +596,9 @@ def save_config(body: dict):
     if "privatekey" not in conf.lower():
         raise HTTPException(400, "Config has no PrivateKey.")
     conf, config_adjusted = _sanitize_ipv6_entries(conf)
+    conf, mtu_note = _ensure_mtu(conf)
+    if mtu_note:
+        config_adjusted = "; ".join(x for x in (config_adjusted, mtu_note) if x)
     try:
         previous = WG_CONF.read_text() if WG_CONF.exists() and WG_CONF.stat().st_size > 0 else None
     except OSError:

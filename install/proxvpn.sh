@@ -301,6 +301,46 @@ EOF
   fi
 }
 
+# PVE's LXC pre-start hook rewrites /etc/resolv.conf with the host DNS
+# servers on EVERY container start. In a container without systemd-resolved
+# that leaves a plain file with (often unreachable) host DNS and destroys the
+# resolvconf symlink, so DHCP DNS and wg-quick's "DNS = 10.2.0.1" are ignored.
+# This unit runs early on boot and restores the symlink; we also start it
+# immediately so an UPDATE fixes the running container without a reboot.
+write_resolvfix() {
+  pct exec "$CT_ID" -- bash -ec 'cat > /usr/local/sbin/proxvpn-resolvfix <<"EOF"
+#!/bin/sh
+if [ -x /sbin/resolvconf ]; then
+  if [ ! -L /etc/resolv.conf ] || [ "$(readlink /etc/resolv.conf)" != "../run/resolvconf/resolv.conf" ]; then
+    rm -f /etc/resolv.conf
+    ln -s ../run/resolvconf/resolv.conf /etc/resolv.conf
+  fi
+  /sbin/resolvconf -u >/dev/null 2>&1 || true
+fi
+EOF
+chmod 755 /usr/local/sbin/proxvpn-resolvfix
+cat > /etc/systemd/system/proxvpn-resolvfix.service <<"EOF"
+[Unit]
+Description=ProxVPN: keep /etc/resolv.conf managed by resolvconf
+After=local-fs.target
+Before=network-online.target wg-quick@proton.service proxvpn.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/proxvpn-resolvfix
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable proxvpn-resolvfix.service >/dev/null 2>&1 || true
+systemctl start proxvpn-resolvfix.service >/dev/null 2>&1 || true
+'
+  msg_ok "DNS resolver guard active (/etc/resolv.conf survives PVE start hook)"
+}
+
 # Install packages inside the CT with retries: right after first boot DHCP
 # and DNS can take a moment, and a single failed 'apt-get update' used to
 # abort the whole installation. $1 = space separated package list.
@@ -319,8 +359,13 @@ apt_install() {
       dns_snapshot=$(grep -E "^(nameserver|search|domain)[[:space:]]" /etc/resolv.conf || true)
     fi
     # A previously installed resolvconf can leave resolv.conf stale/empty
-    # (LXC without systemd-resolved) - heal it before apt needs DNS.
+    # (LXC without systemd-resolved), and the PVE pre-start hook may have
+    # replaced the symlink with a plain host-DNS file. Heal it before apt.
     if ! getent hosts deb.debian.org >/dev/null 2>&1 && command -v resolvconf >/dev/null 2>&1; then
+      if [ ! -L /etc/resolv.conf ] && [ -e /run/resolvconf/resolv.conf ]; then
+        rm -f /etc/resolv.conf
+        ln -s ../run/resolvconf/resolv.conf /etc/resolv.conf
+      fi
       resolvconf -u >/dev/null 2>&1 || true
     fi
     ok=0
@@ -333,9 +378,14 @@ apt_install() {
     # The Debian resolvconf package replaces /etc/resolv.conf with a symlink
     # during install. In an LXC without systemd-resolved the generated file
     # can stay empty until a DHCP hook fires - that killed DNS for the app
-    # download and WireGuard endpoint resolution. Regenerate it right away
-    # and fall back to the pre-install nameservers if necessary.
-    if ! getent hosts deb.debian.org >/dev/null 2>&1 && command -v resolvconf >/dev/null 2>&1; then
+    # download and WireGuard endpoint resolution. Enforce the symlink,
+    # regenerate it right away and fall back to the pre-install nameservers
+    # if necessary.
+    if command -v resolvconf >/dev/null 2>&1; then
+      if [ ! -L /etc/resolv.conf ]; then
+        rm -f /etc/resolv.conf
+        ln -s ../run/resolvconf/resolv.conf /etc/resolv.conf
+      fi
       resolvconf -u >/dev/null 2>&1 || true
     fi
     if ! getent hosts deb.debian.org >/dev/null 2>&1 && [[ -n "$dns_snapshot" ]] && command -v resolvconf >/dev/null 2>&1; then
@@ -518,6 +568,7 @@ if [[ "$UPDATE" == "1" ]]; then
   # (v1 = no IPv6 rules, no auth) ends up on the same state as a fresh install.
   ensure_settings
   write_killswitch
+  write_resolvfix
   write_unit
   write_watchdog
   ensure_tun_device
@@ -669,6 +720,7 @@ msg_ok "Web UI password set (printed at the end of this install)"
 # ----------------------- KILL SWITCH / UNIT / VERIFY -----------------------
 ensure_settings
 write_killswitch
+write_resolvfix
 msg_info "Installing systemd service (Restart=always, after network-online)"
 write_unit
 msg_ok "Service proxvpn enabled and started"

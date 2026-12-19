@@ -54,6 +54,10 @@ grep -q 'wireguard-tools nftables' "$REPO/install/proxvpn.sh" && ok "uses wiregu
 grep -q 'apt_install "wireguard' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
 grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for DHCP+DNS before apt" || bad "installer waits for network"
 grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv.conf after resolvconf install" || bad "resolvconf DNS heal present"
+grep -q 'write_resolvfix' "$REPO/install/proxvpn.sh" && ok "boot-time resolv.conf guard (PVE pre-start hook)" || bad "resolvfix guard present"
+grep -q 'proxvpn-resolvfix.service' "$REPO/install/proxvpn.sh" && ok "resolvfix systemd unit installed" || bad "resolvfix unit installed"
+grep -q '_ensure_mtu' "$REPO/app/backend/main.py" && ok "backend injects safe MTU 1280 when config omits it" || bad "MTU sanitizer present"
+grep -q 'DNS resolution failed' "$REPO/app/backend/main.py" && ok "test verdict names DNS failure explicitly" || bad "test DNS verdict"
 grep -q 'WATCHDOG_ENV_SET' "$REPO/install/proxvpn.sh" && ok "explicit WATCHDOG/KILL_SWITCH override UI settings" || bad "env settings override present"
 grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer respects disabled setting" || bad "watchdog respects disabled setting"
 grep -q 'WATCHDOG_ACTIVE' "$REPO/install/proxvpn.sh" && ok "summary reflects actual watchdog state" || bad "summary watchdog state"
@@ -196,6 +200,14 @@ r = c.post("/api/config", json={"config": "\ufeff[Interface]\r\nPrivateKey = crl
 saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
 ck("CRLF/BOM config accepted", r.status_code == 200)
 ck("CRLF normalized to LF", "\r" not in saved and saved.startswith("[Interface]"))
+
+# MTU: Proton configs without MTU get the safe 1280 default; explicit MTU kept
+r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = mtu-test\nMTU = 1380\n[Peer]\nPublicKey = y"})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("explicit MTU preserved", r.status_code == 200 and "MTU = 1380" in saved and "MTU = 1280" not in saved)
+r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = mtu-default\n[Peer]\nPublicKey = y"})
+saved = pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text()
+ck("missing MTU gets 1280", r.status_code == 200 and "MTU = 1280" in saved and "MTU = 1280 ergänzt" in (r.json().get("config_adjusted") or ""))
 
 # strip rejects but own parser accepts (prose around a valid config) -> saved cleaned
 pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).touch()

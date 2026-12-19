@@ -317,7 +317,7 @@ export default function App() {
       } else if (r.tunnel_started || r.tunnel_restarted) {
         toast(r.strip_warning
           ? 'Config gespeichert (wg-quick-Warnung, siehe Diagnose) – Tunnel läuft'
-          : r.config_adjusted ? 'Config gespeichert (IPv6-Route angepasst) – Tunnel läuft' : 'WireGuard-Config gespeichert – Tunnel läuft')
+          : r.config_adjusted ? 'Config gespeichert (IPv6/MTU angepasst) – Tunnel läuft' : 'WireGuard-Config gespeichert – Tunnel läuft')
       } else {
         toast('WireGuard-Config gespeichert – Auto-Reconnect aktiv')
       }

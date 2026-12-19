@@ -25,6 +25,10 @@ Native **WireGuard**-Verbindung zu **ProtonVPN**, **permanenter nftables-Kill-Sw
 - **Kein Node.js im Container** – das Frontend wird vorab gebaut und mitgeliefert
 - Die nftables-Config wird zentral vom Backend aus `/etc/proxvpn/settings.json` generiert –
   Installer und Web UI nutzen dieselbe Logik und können nie auseinanderlaufen
+- **Reboot-sicherer DNS-Guard**: Proxmox' LXC-Pre-Start-Hook überschreibt bei jedem Start
+  `/etc/resolv.conf` mit den Host-DNS-Servern. `proxvpn-resolvfix.service` stellt früh beim
+  Boot den `resolvconf`-Symlink wieder her, damit DHCP-DNS und `DNS = 10.2.0.1` aus der
+  Proton-Config (über den Tunnel) tatsächlich greifen
 
 ## Installation (Einzeiler auf dem Proxmox-Host)
 
@@ -129,6 +133,8 @@ Boots**. Die häufigsten Ursachen:
 | `wg-quick up` scheitert an Routen (`rtnetlink: Cannot add`) | Proton-`AllowedIPs` enthält `::/0`, CT hat aber keine globale IPv6 | Behoben: Beim Speichern werden IPv6-Einträge (`::/0`, `Address`, `DNS`) auf IPv4-only-CTs automatisch entfernt (Hinweis im Toast) |
 | `resolvconf not found` im wg-quick-Log | Paket fehlt (Proton-Config setzt `DNS = …`) | Behoben: `resolvconf` ist in den apt-Listen von Install + Update |
 | Tunnel startet nicht neu, obwohl Watchdog aktiv sein sollte | Watchdog in den UI-Einstellungen deaktiviert (`watchdog: false`) | In der UI „Firewall & Einstellungen“ → Tunnel-Watchdog einschalten (oder `WATCHDOG=1 UPDATE=1`) |
+| Kachel „Tunnel“ grün / frischer Handshake, aber Test & Browser scheitern mit `Resolving timed out` | Proxmox-Start-Hook hat `/etc/resolv.conf` mit nicht erreichbarem Host-DNS überschrieben; `DNS = 10.2.0.1` wird ignoriert | Behoben: `proxvpn-resolvfix.service` (per `UPDATE=1` nachrüsten) — `/etc/resolv.conf` muss Symlink auf `../run/resolvconf/resolv.conf` sein |
+| Handshake & DNS ok, aber HTTPS-Test läuft in Timeout (kleine Pakete gehen, große TLS-Antworten nicht) | wg-quick-Default-MTU 1420 ist auf Strecken mit kleinerem Path-MTU (PPPoE/VPN/NAT) zu groß | Behoben: Backend ergänzt bei Proton-Configs ohne MTU automatisch `MTU = 1280` (eine explizite `MTU = ...` bleibt erhalten) |
 
 Von Hand auf dem Host debuggen:
 
@@ -260,7 +266,7 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root (46 Checks)
+bash test/harness.sh     # offline, kein Proxmox, kein Root (50 Checks)
 ```
 
 Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)
