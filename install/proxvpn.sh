@@ -304,6 +304,10 @@ EOF
 # Install packages inside the CT with retries: right after first boot DHCP
 # and DNS can take a moment, and a single failed 'apt-get update' used to
 # abort the whole installation. $1 = space separated package list.
+# --no-install-recommends + wireguard-tools are intentional: the 'wireguard'
+# metapackage depends on wireguard-modules and pulls a full linux-image into
+# the LXC (1.3 GB, depmod hangs on slow storage); python3-pip Recommends
+# would drag in gcc/build-essential. The kernel module comes from the host.
 apt_install() {
   pct exec "$CT_ID" -- bash -ec '
     set -e
@@ -321,7 +325,7 @@ apt_install() {
     fi
     ok=0
     for attempt in 1 2 3 4 5; do
-      if apt-get update -qq && apt-get install -y -qq "${pkgs[@]}" >/dev/null; then ok=1; break; fi
+      if apt-get update -qq && apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >/dev/null; then ok=1; break; fi
       echo "INFO: apt-get failed (attempt $attempt) - retrying (network/DNS may still be coming up)" >&2
       sleep 4
     done
@@ -500,7 +504,7 @@ if [[ "$UPDATE" == "1" ]]; then
   [[ -n "$CT_ID" ]] || { msg_error "UPDATE=1 but no container named '${CT_NAME}' exists."; exit 1; }
   msg_info "UPDATE: refreshing ${APP} inside existing CT ${CT_ID}"
 
-  apt_install "curl wget ca-certificates python3 python3-venv wireguard nftables python3-pip resolvconf"
+  apt_install "curl wget ca-certificates python3 python3-venv wireguard-tools nftables python3-pip resolvconf"
 
   msg_info "Fetching updated ${APP} sources (with download retry)"
   fetch_app_sources
@@ -642,7 +646,7 @@ fi
 # NOTE: no nodejs/npm - the frontend is prebuilt and shipped in the repo.
 # Node in the CT caused CPU spikes on small hosts and is a needless attack surface.
 msg_info "Installing base packages inside CT (this can take a few minutes)"
-apt_install "wireguard nftables python3 python3-venv python3-pip curl wget ca-certificates resolvconf"
+apt_install "wireguard-tools nftables python3 python3-venv python3-pip curl wget ca-certificates resolvconf"
 msg_ok "Base packages installed"
 
 # ----------------------- INSIDE CT: APP -----------------------

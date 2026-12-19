@@ -77,6 +77,8 @@ Was der Installer macht:
    bevor `/opt/proxvpn` aktualisiert wird – ein abgebrochener Download zerstört nichts
 4. installiert die Python-Umgebung (FastAPI/uvicorn), setzt Passwort,
    `settings.json`, nftables-Kill-Switch, systemd-Service und Watchdog-Timer
+   (im LXC werden nur `wireguard-tools` + `nftables` gebraucht – kein Kernel-Paket;
+   das WireGuard-Modul kommt vom Proxmox-Host-Kernel, apt läuft mit `--no-install-recommends`)
 5. prüft `systemctl is-active proxvpn` + `/api/health` im Container **und** die
    Erreichbarkeit der UI vom Proxmox-Host aus und gibt eine Summary-Box mit URL,
    Passwort und nächsten Schritten aus
@@ -258,7 +260,7 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root (43 Checks)
+bash test/harness.sh     # offline, kein Proxmox, kein Root (46 Checks)
 ```
 
 Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)

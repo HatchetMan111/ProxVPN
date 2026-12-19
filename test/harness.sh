@@ -49,6 +49,8 @@ grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct log
 grep -q 'remove_tun_conf_lines' "$REPO/install/proxvpn.sh" && ok "TUN passthrough rollback present" || bad "TUN passthrough rollback present"
 grep -q 'warn_if_unreachable_from_host' "$REPO/install/proxvpn.sh" && ok "host-side UI reachability check present" || bad "host-side UI reachability check present"
 grep -q 'apt_install "curl wget' "$REPO/install/proxvpn.sh" && ok "UPDATE installs wget (fetch helper dependency)" || bad "UPDATE installs wget"
+grep -q -- '--no-install-recommends' "$REPO/install/proxvpn.sh" && ok "apt skips recommends (no gcc/kernel bloat)" || bad "apt no-install-recommends"
+grep -q 'wireguard-tools nftables' "$REPO/install/proxvpn.sh" && ok "uses wireguard-tools (not kernel-pulling metapackage)" || bad "wireguard-tools used"
 grep -q 'apt_install "wireguard' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
 grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for DHCP+DNS before apt" || bad "installer waits for network"
 grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv.conf after resolvconf install" || bad "resolvconf DNS heal present"
