@@ -122,15 +122,20 @@ fetch_app_sources() {
     mkdir -p /tmp/proxvpn-stage /opt/proxvpn
     ok=0
     for attempt in 1 2 3; do
-      if wget -q -t 2 -T 60 -O /tmp/proxvpn.tar.gz "'"$REPO_TARBALL"'"; then
+      if wget -t 2 -T 60 -O /tmp/proxvpn.tar.gz "'"$REPO_TARBALL"'" 2>/tmp/proxvpn-wget.err; then
         if gzip -t /tmp/proxvpn.tar.gz 2>/dev/null; then ok=1; break; fi
         echo "INFO: tarball download truncated/corrupt (attempt $attempt) - retrying" >&2
       else
-        echo "INFO: tarball download failed (attempt $attempt) - retrying" >&2
+        echo "INFO: tarball download failed (attempt $attempt): $(tail -n 1 /tmp/proxvpn-wget.err 2>/dev/null) - retrying" >&2
       fi
       sleep 3
     done
-    [[ $ok == 1 ]] || { echo "ERROR: tarball download failed after 3 attempts: '"$REPO_TARBALL"'" >&2; exit 1; }
+    [[ $ok == 1 ]] || {
+      echo "ERROR: tarball download failed after 3 attempts: '"$REPO_TARBALL"'" >&2
+      tail -n 5 /tmp/proxvpn-wget.err >&2 2>/dev/null || true
+      exit 1
+    }
+    rm -f /tmp/proxvpn-wget.err
     tar -xzf /tmp/proxvpn.tar.gz -C /tmp/proxvpn-stage --strip-components=1
     test -f /tmp/proxvpn-stage/app/backend/main.py || {
       echo "ERROR: app sources incomplete in tarball" >&2; exit 1; }
@@ -301,12 +306,40 @@ apt_install() {
     export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
     read -r -a pkgs <<< "$1"
     ok=0
+    dns_snapshot=""
+    if [[ -r /etc/resolv.conf ]]; then
+      dns_snapshot=$(grep -E "^(nameserver|search|domain)[[:space:]]" /etc/resolv.conf || true)
+    fi
+    # A previously installed resolvconf can leave resolv.conf stale/empty
+    # (LXC without systemd-resolved) - heal it before apt needs DNS.
+    if ! getent hosts deb.debian.org >/dev/null 2>&1 && command -v resolvconf >/dev/null 2>&1; then
+      resolvconf -u >/dev/null 2>&1 || true
+    fi
+    ok=0
     for attempt in 1 2 3 4 5; do
       if apt-get update -qq && apt-get install -y -qq "${pkgs[@]}" >/dev/null; then ok=1; break; fi
       echo "INFO: apt-get failed (attempt $attempt) - retrying (network/DNS may still be coming up)" >&2
       sleep 4
     done
     [[ $ok == 1 ]] || { echo "ERROR: apt-get update/install failed after 5 attempts - check CT network/DNS" >&2; exit 1; }
+    # The Debian resolvconf package replaces /etc/resolv.conf with a symlink
+    # during install. In an LXC without systemd-resolved the generated file
+    # can stay empty until a DHCP hook fires - that killed DNS for the app
+    # download and WireGuard endpoint resolution. Regenerate it right away
+    # and fall back to the pre-install nameservers if necessary.
+    if ! getent hosts deb.debian.org >/dev/null 2>&1 && command -v resolvconf >/dev/null 2>&1; then
+      resolvconf -u >/dev/null 2>&1 || true
+    fi
+    if ! getent hosts deb.debian.org >/dev/null 2>&1 && [[ -n "$dns_snapshot" ]] && command -v resolvconf >/dev/null 2>&1; then
+      mkdir -p /etc/resolvconf/resolv.conf.d
+      printf "%s\n" "$dns_snapshot" > /etc/resolvconf/resolv.conf.d/base
+      resolvconf -u >/dev/null 2>&1 || true
+    fi
+    if ! getent hosts deb.debian.org >/dev/null 2>&1; then
+      echo "ERROR: DNS resolution still broken after package install (/etc/resolv.conf):" >&2
+      cat /etc/resolv.conf >&2 || true
+      exit 1
+    fi
   ' _ "$1"
 }
 

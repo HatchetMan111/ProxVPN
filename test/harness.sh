@@ -48,6 +48,7 @@ grep -q 'warn_if_unreachable_from_host' "$REPO/install/proxvpn.sh" && ok "host-s
 grep -q 'apt_install "curl wget' "$REPO/install/proxvpn.sh" && ok "UPDATE installs wget (fetch helper dependency)" || bad "UPDATE installs wget"
 grep -q 'apt_install "wireguard' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
 grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for DHCP+DNS before apt" || bad "installer waits for network"
+grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv.conf after resolvconf install" || bad "resolvconf DNS heal present"
 grep -q 'WATCHDOG_ENV_SET' "$REPO/install/proxvpn.sh" && ok "explicit WATCHDOG/KILL_SWITCH override UI settings" || bad "env settings override present"
 grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer respects disabled setting" || bad "watchdog respects disabled setting"
 grep -q '"-b", "-u", f"wg-quick@{WG_IF}"' "$REPO/app/backend/main.py" && ok "diagnose reads current-boot journal only" || bad "diagnose journal current boot"
