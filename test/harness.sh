@@ -54,6 +54,7 @@ grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for 
 grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv.conf after resolvconf install" || bad "resolvconf DNS heal present"
 grep -q 'WATCHDOG_ENV_SET' "$REPO/install/proxvpn.sh" && ok "explicit WATCHDOG/KILL_SWITCH override UI settings" || bad "env settings override present"
 grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer respects disabled setting" || bad "watchdog respects disabled setting"
+grep -q 'WATCHDOG_ACTIVE' "$REPO/install/proxvpn.sh" && ok "summary reflects actual watchdog state" || bad "summary watchdog state"
 grep -q '"-b", "-u", f"wg-quick@{WG_IF}"' "$REPO/app/backend/main.py" && ok "diagnose reads current-boot journal only" || bad "diagnose journal current boot"
 grep -q -- '--interface", "eth0"' "$REPO/app/backend/main.py" && ok "direct IP probe bound to eth0" || bad "direct IP probe bound to eth0"
 

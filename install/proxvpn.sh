@@ -265,6 +265,7 @@ write_watchdog() {
   local WD="1"
   WD=$(pct exec "$CT_ID" -- /opt/proxvpn/venv/bin/python -c 'import json; print("1" if json.load(open("/etc/proxvpn/settings.json")).get("watchdog", True) else "0")' 2>/dev/null || echo 1)
   [[ "$WD" == "0" || "$WD" == "1" ]] || WD=1
+  WATCHDOG_ACTIVE="$WD"
   pct exec "$CT_ID" -- bash -ec 'cat > /etc/systemd/system/proxvpn-watchdog.service <<EOF
 [Unit]
 Description=ProxVPN tunnel watchdog (restarts stale WireGuard handshake)
@@ -471,7 +472,11 @@ print_summary() {
   echo "       route on your router). The built-in 'Anleitung' card in the UI"
   echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
   [[ "${NEW_SETTINGS:-0}" == "1" ]] && echo "  Settings written (/etc/proxvpn/settings.json) — editable in the Web UI."
-  echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF} + watchdog)."
+  if [[ "${WATCHDOG_ACTIVE:-1}" == "1" ]]; then
+    echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF} + watchdog)."
+  else
+    echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF}); watchdog disabled."
+  fi
   [[ -n "$ALLOW_CIDR" ]] && echo "  Forwarding restricted to ${ALLOW_CIDR} (ALLOW_CIDR)."
   [[ -n "$DNS_SERVERS" ]] && echo "  DNS bypass for: ${DNS_SERVERS} (AdGuard/Pi-hole — see guide)."
   echo -e "  ${GN}${LINE}${CL}"
