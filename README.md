@@ -6,14 +6,19 @@ Native **WireGuard**-Verbindung zu **ProtonVPN**, **permanenter nftables-Kill-Sw
 **React-Web-UI** zum Verbinden, Trennen und Testen – mit Login.
 
 - Läuft komplett lokal, keine Cloud-Dienste
-- Unprivileged LXC (~1 GB RAM, 4 GB Disk, `onboot: 1`, nesting)
-- Web UI auf Port **8090** (bindet `0.0.0.0`, **Passwort-Login**, Session-Tokens)
+- Unprivileged LXC (~1 GB RAM, 4 GB Disk, `onboot: 1`, `nesting=1,keyctl=1`)
+- **TUN-Passthrough inklusive**: der Installer trägt `cgroup 10:200` und den
+  Bind-Mount für `/dev/net/tun` in die LXC-Config ein – vor dem ersten Start
+  (und per `UPDATE=1` nachgerüstet, mit automatischem Rollback, falls ein
+  PVE-Host den Container damit nicht starten kann)
+- Web UI auf Port **8090** (bindet `0.0.0.0`, **Passwort-Login**, Session-Tokens, 12 h gültig)
 - **Kill Switch per UI schaltbar** (aus = bei getrenntem Tunnel geht LAN-Traffic direkt raus)
 - **DNS-Integration (AdGuard / Pi-hole)**: konfigurierte DNS-IPs umgehen den Kill Switch immer –
   der Werbe-/Tracker-Filter bleibt aktiv, auch wenn der Tunnel gerade getrennt ist
 - **Gateway-CIDR per UI** einschränkbar (welche Geräte das Gateway nutzen dürfen)
-- **Tunnel-Watchdog**: startet den Tunnel neu, wenn der Handshake > 3 Min. stillsteht
+- **Tunnel-Watchdog** (per UI schaltbar): startet den Tunnel neu, wenn der Handshake > 3 Min. stillsteht
 - **Traffic-Zähler** pro Regel (Tunnel-Forward, DNS-Forward) direkt in der UI
+- **Eingebaute Anleitung** in der Web-UI (Schnellstart, Clients, AdGuard/Pi-hole, Fehlersuche)
 - systemd-Service mit `Restart=always` nach `network-online.target`
 - WireGuard-Interface: `proton` (aus `/etc/wireguard/proton.conf`)
 - Tunnel verbindet nach Reboot automatisch neu (`wg-quick@proton`)
@@ -22,6 +27,9 @@ Native **WireGuard**-Verbindung zu **ProtonVPN**, **permanenter nftables-Kill-Sw
   Installer und Web UI nutzen dieselbe Logik und können nie auseinanderlaufen
 
 ## Installation (Einzeiler auf dem Proxmox-Host)
+
+Voraussetzungen: Proxmox VE 8/9, Root-Zugang auf dem Host, Internetzugang.
+Ein Debian-12-Template wird bei Bedarf automatisch heruntergeladen.
 
 ```bash
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
@@ -38,24 +46,44 @@ Optionale Variablen vor dem Einzeiler:
 | Variable | Default | Bedeutung |
 |---|---|---|
 | `CT_ID` | nächste freie ID | feste Container-ID |
+| `CT_NAME` | `proxvpn` | Hostname des Containers |
 | `CORES` | 2 | vCPU |
 | `RAM` | 1024 | MiB |
 | `DISK` | 4 | GiB |
 | `BRIDGE` | vmbr0 | Bridge |
 | `VLAN` | – | VLAN-Tag (optional) |
 | `ROOTFS_STORAGE` | auto | erster lvm-thin, sonst `local-lvm` |
+| `WEB_PORT` | 8090 | Port der Web-UI im Container |
 | `ALLOW_CIDR` | – (alle) | nur dieses Subnetz darf das Gateway nutzen (später per UI änderbar) |
 | `DNS_SERVERS` | – | kommagetrennte LAN-DNS-IPs (AdGuard/Pi-hole), umgehen den Kill Switch |
-| `KILL_SWITCH` | 1 | `0` = Kill Switch ab Installation aus |
-| `WATCHDOG` | 1 | `0` = Tunnel-Watchdog deaktivieren |
+| `KILL_SWITCH` | 1 | `0` = Kill Switch ab Installation aus (überschreibt bei Update die UI-Einstellung) |
+| `WATCHDOG` | 1 | `0` = Tunnel-Watchdog deaktivieren (überschreibt bei Update die UI-Einstellung) |
 | `WEB_PASSWORD` | Zufall | Web-UI-Passwort explizit setzen |
 | `NO_IPV6` | 0 | `1` = IPv6-Kill-Switch überspringen |
-| `UPDATE` | 0 | `1` = bestehenden Container aktualisieren (Config + Passwort bleiben) |
+| `UPDATE` | 0 | `1` = bestehenden Container aktualisieren (Config + Passwort + UI-Settings bleiben) |
 | `REINSTALL` | 0 | `1` = bestehenden Container löschen und neu bauen |
 
 ```bash
 CT_ID=125 ALLOW_CIDR=192.168.1.0/24 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
 ```
+
+Was der Installer macht:
+
+1. erstellt den LXC (Debian 12, unprivileged, `nesting=1,keyctl=1`, `onboot: 1`) mit
+   TUN-Passthrough **vor** dem ersten Start
+2. wartet auf Container-Init, DHCP und DNS; `apt-get update/install` läuft mit
+   automatischen Wiederholungen (frische Container brauchen manchmal ein paar Sekunden)
+3. lädt die App-Quellen mit 3 Versuchen + `gzip -t`-Prüfung in ein Staging-Verzeichnis,
+   bevor `/opt/proxvpn` aktualisiert wird – ein abgebrochener Download zerstört nichts
+4. installiert die Python-Umgebung (FastAPI/uvicorn), setzt Passwort,
+   `settings.json`, nftables-Kill-Switch, systemd-Service und Watchdog-Timer
+5. prüft `systemctl is-active proxvpn` + `/api/health` im Container **und** die
+   Erreichbarkeit der UI vom Proxmox-Host aus und gibt eine Summary-Box mit URL,
+   Passwort und nächsten Schritten aus
+
+Kann der Container mit TUN-Passthrough nicht starten (hostabhängig), nimmt der
+Installer die Passthrough-Zeilen automatisch zurück, startet den CT erneut und
+weist auf die fehlende TUN-Fähigkeit hin (die UI-Diagnose zeigt sie an).
 
 Das **Web-UI-Passwort** wird am Ende der Installation in einer Summary-Box
 ausgegeben (und steht in `/etc/proxvpn/auth.json` im Container, Rechte 600).
@@ -86,8 +114,8 @@ die wichtigsten Schritte stehen also direkt dort, wo man sie braucht.
 Erst in der Web UI den Button **„🔍 Diagnose“** drücken – er prüft die ganze
 Kette (Config vorhanden → von `wg-quick` akzeptiert → `/dev/net/tun` im LXC →
 Interface aktiv → Handshake frisch → Endpoint auflösbar → Auto-Start aktiv →
-Default-Route → Kill Switch) und zeigt das `wg-quick@proton`-Log. Die häufigsten
-Ursachen:
+Default-Route → Kill Switch) und zeigt das `wg-quick@proton`-Log **des aktuellen
+Boots**. Die häufigsten Ursachen:
 
 | Symptom | Ursache | Fix |
 |---|---|---|
@@ -96,15 +124,16 @@ Ursachen:
 | Endpoint nicht auflösbar | CT-DNS kaputt (Hostnamen müssen *vor* dem Tunnelstart via Router-DNS auflösen) | DHCP/DNS des CT prüfen; kein separates `resolvconf`-Gefummel nötig |
 | `wg-quick up` schlägt im Log fehl | Config ungültig oder Interface schon da | Log im Diagnose-Ergebnis lesen; sauber neu: „■ Trennen“ → Config erneut speichern |
 | Config wird beim Einfügen abgelehnt | Windows-Zeilenenden (CRLF)/BOM, Text vor `[Interface]`, oder `wg-quick strip` stolpert | Behoben: Normalisierung + Block ab `[Interface]` + eigener Parser als Fallback (Keys als 32-Byte-Base64) – die Config wird dann gespeichert, der Tunnel-Start entscheidet |
-| `wg-quick up` scheitert an Routen (`rtnetlink: Cannot add`) | Proton-`AllowedIPs` enthält `::/0`, CT hat aber keine globale IPv6 | Behoben: Beim Speichern wird `::/0` auf IPv4-only-CTs automatisch entfernt (Hinweis im Toast) |
+| `wg-quick up` scheitert an Routen (`rtnetlink: Cannot add`) | Proton-`AllowedIPs` enthält `::/0`, CT hat aber keine globale IPv6 | Behoben: Beim Speichern werden IPv6-Einträge (`::/0`, `Address`, `DNS`) auf IPv4-only-CTs automatisch entfernt (Hinweis im Toast) |
 | `resolvconf not found` im wg-quick-Log | Paket fehlt (Proton-Config setzt `DNS = …`) | Behoben: `resolvconf` ist in den apt-Listen von Install + Update |
+| Tunnel startet nicht neu, obwohl Watchdog aktiv sein sollte | Watchdog in den UI-Einstellungen deaktiviert (`watchdog: false`) | In der UI „Firewall & Einstellungen“ → Tunnel-Watchdog einschalten (oder `WATCHDOG=1 UPDATE=1`) |
 
 Von Hand auf dem Host debuggen:
 
 ```bash
 pct exec <CT-ID> -- ls -l /dev/net/tun
 pct exec <CT-ID> -- wg show proton
-pct exec <CT-ID> -- journalctl -u wg-quick@proton -n 50 --no-pager
+pct exec <CT-ID> -- journalctl -b -u wg-quick@proton -n 50 --no-pager
 ```
 
 ### Als Gateway nutzen
@@ -131,16 +160,18 @@ table inet proxvpn6 { forward: policy drop; postrouting: masquerade oifname "pro
 
 ⚠️ Ohne `ALLOW_CIDR` darf **jedes** Gerät im LAN das Gateway als Default-Gateway
 setzen. Wenn das nicht gewünscht ist, `ALLOW_CIDR` beim Installieren angeben.
+Der Kill Switch schützt **weitergeleiteten** Traffic der LAN-Clients; der
+Container selbst (z. B. der Public-IP-Test) ist nicht blockiert.
 
 ## Was der „Test“ wirklich prüft
 
 `POST /api/test` fragt mehrere IP-Dienste (ipify, ifconfig.me, icanhazip)
 **gebunden an das WireGuard-Interface** ab (`curl --interface proton`).
 Eine Antwort kann also nur durch den Tunnel kommen – anders als vorher, wo
-`api.ipify.org` einfach per Default-Route abgefragt wurde (Timeout 15 s,
-identisches Ergebnis bei up und down). Bei getrenntem Tunnel wird zusätzlich
-die **direkte** IP angezeigt, damit klar ist, dass der Kill Switch nur
-weitergeleiteten Traffic schützt, nicht den Host selbst.
+`api.ipify.org` einfach per Default-Route abgefragt wurde. Die **direkte** IP
+wird zusätzlich **an `eth0` gebunden** ermittelt (`curl --interface eth0`),
+damit bei aktivem Tunnel nicht versehentlich die Tunnel-IP als „direkt“ gilt.
+Bei getrenntem Tunnel zeigt der Test die Situation ehrlich an.
 
 ## Update
 
@@ -148,19 +179,38 @@ weitergeleiteten Traffic schützt, nicht den Host selbst.
 UPDATE=1 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
 ```
 
-Das aktualisiert App + Backend + Frontend im bestehenden Container und schreibt
-auch **Kill Switch und systemd-Unit** neu (z. B. um `ALLOW_CIDR` oder den
-IPv6-Kill-Switch nachzuziehen). Die WireGuard-Config bleibt unberührt.
+Das aktualisiert App + Backend + Frontend im bestehenden Container. Dabei werden
+auch **Kill Switch, systemd-Unit und Watchdog** neu geschrieben, damit ältere
+Installationen auf denselben Stand wie eine Neuinstallation kommen. Die
+WireGuard-Config bleibt unberührt. `wget` wird beim Update mitinstalliert
+(nötig für den Quell-Download) und `apt` wiederholt fehlgeschlagene Läufe
+automatisch.
 
-Das Passwort bleibt erhalten. Wurde der Container noch **vor** der Auth-Einführung
-installiert (keine `auth.json`), erzeugt das Update ein Passwort und gibt es aus –
-sonst liefe die neue Version mit offener UI. Mit `WEB_PASSWORD=...` setzt du das
-Passwort beim Update explizit neu. Alternativ von Hand:
+- **Passwort** bleibt erhalten. Wurde der Container noch **vor** der
+  Auth-Einführung installiert (keine `auth.json`), erzeugt das Update ein
+  Passwort und gibt es aus. Mit `WEB_PASSWORD=...` setzt du es beim Update
+  explizit neu.
+- **UI-Einstellungen** (`killswitch`, `dns_servers`, `allow_cidr`, `watchdog`)
+  bleiben erhalten. Explizit übergebene Env-Variablen (`KILL_SWITCH=0/1`,
+  `WATCHDOG=0/1`, `DNS_SERVERS=...`, `ALLOW_CIDR=...`) überschreiben sie.
+- **Watchdog** wird nur aktiviert, wenn `watchdog` in den Einstellungen `true`
+  ist (bzw. `WATCHDOG=1` gesetzt wurde); bei `false` wird der Timer deaktiviert.
+- **TUN-Passthrough** wird nachgerüstet, falls `/dev/net/tun` fehlt (ein
+  CT-Neustart); scheitert der Start, werden die Zeilen automatisch zurückgerollt.
+- Die UI wird am Ende vom Host aus auf Erreichbarkeit geprüft.
+
+Alternativ nur die App von Hand aktualisieren (Config, Unit und Firewall bleiben
+dann unangetastet):
 
 ```bash
 pct exec <CT-ID> -- bash -ec '
-  wget -O /tmp/proxvpn.tar.gz https://github.com/HatchetMan111/ProxVPN/archive/refs/heads/main.tar.gz
-  gzip -t /tmp/proxvpn.tar.gz && tar -xzf /tmp/proxvpn.tar.gz -C /opt/proxvpn --strip-components=1
+  set -e
+  rm -rf /tmp/proxvpn-stage && mkdir -p /tmp/proxvpn-stage
+  wget -q -t 2 -T 60 -O /tmp/proxvpn.tar.gz https://github.com/HatchetMan111/ProxVPN/archive/refs/heads/main.tar.gz
+  gzip -t /tmp/proxvpn.tar.gz
+  tar -xzf /tmp/proxvpn.tar.gz -C /tmp/proxvpn-stage --strip-components=1
+  cp -a /tmp/proxvpn-stage/. /opt/proxvpn/
+  rm -rf /tmp/proxvpn-stage /tmp/proxvpn.tar.gz
   /opt/proxvpn/venv/bin/pip install -q -r /opt/proxvpn/app/backend/requirements.txt
   systemctl restart proxvpn'
 ```
@@ -178,7 +228,7 @@ ProxVPN/
 ├── install/proxvpn.sh            # Proxmox-Host-Installer (Community-Script-Stil)
 ├── test/harness.sh               # Offline-Harness (gemockte System-Commands, kein Root)
 └── app/
-    ├── backend/                  # FastAPI (main.py, requirements.txt, systemd-Unit)
+    ├── backend/                  # FastAPI (main.py, watchdog.py, requirements.txt)
     │   └── static/               # gebautes Frontend (committed, wird nicht im CT gebaut)
     └── frontend/                 # React + Vite (Quelle; Build lokal, siehe .gitignore)
 ```
@@ -194,13 +244,13 @@ API-Endpoints:
 | `/api/logout` | POST | Session-Token verwerfen |
 | `/api/connect` | POST | `wg-quick up proton` (idempotent) |
 | `/api/disconnect` | POST | `wg-quick down proton` (idempotent) |
-| `/api/test` | POST | Public-IP-Test **durch** das Tunnel-Interface |
-| `/api/config` | POST | WireGuard-Config speichern (validiert, Auto-Start, Auto-Reconnect) |
-| `/api/diagnose` | POST | Tunnel-Kette prüfen (Config, TUN, Handshake, Endpoint, Log) mit konkretem Hinweis |
-| `/api/settings` | GET/POST | Kill Switch, DNS-Server, CIDR, Watchdog (baut Firewall neu) |
-| `/api/dnstest` | POST | Erreichbarkeitstest der konfigurierten DNS-Server (Port 53) |
+| `/api/test` | POST | Public-IP-Test **durch** das Tunnel-Interface (+ direkte IP via `eth0`) |
+| `/api/config` | POST | WireGuard-Config speichern (validiert, Auto-Start, Auto-Reconnect); Config bleibt gespeichert, ein fehlgeschlagener Tunnelstart kommt als `tunnel_error` in der 200-Antwort |
+| `/api/diagnose` | POST | Tunnel-Kette prüfen (Config, TUN, Handshake, Endpoint, Log des aktuellen Boots) mit konkretem Hinweis |
+| `/api/settings` | GET/POST | Kill Switch, DNS-Server, CIDR, Watchdog (baut Firewall neu, rollt bei Fehler zurück) |
+| `/api/dnstest` | POST | Erreichbarkeitstest der DNS-Server (Port 53), optional für ungespeicherte Draft-Liste |
 | `/api/stats` | GET | Traffic-Zähler aus der Forward-Chain |
-| `/api/logs` | GET | letzte Service-Logzeilen |
+| `/api/logs` | GET | letzte Service-Logzeilen (aktueller Boot) |
 
 Fehler werden immer als **komplette Meldungskette** zurückgegeben
 (Command, Exit-Code, stdout, stderr) und im Installer auch im `bash -x`-Trace.
@@ -208,16 +258,25 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root
+bash test/harness.sh     # offline, kein Proxmox, kein Root (38 Checks)
 ```
+
+Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)
+und die Python-Syntax.
 
 ## Getesteter Ablauf (Referenz)
 
 1. Einzeiler auf dem PVE-Host → CT mit nächster freier ID wird erstellt
-2. Installer verifiziert selbst: `systemctl is-active proxvpn` + HTTP-Check auf `/api/health`
-3. `pct reboot <CT-ID>` → `onboot: 1` startet den CT, systemd startet die App nach
+   (TUN-Passthrough vor dem ersten Start, Netzwerk-/DNS-Wait, apt-Retries)
+2. Installer verifiziert selbst: `systemctl is-active proxvpn` + HTTP-Check auf
+   `/api/health` im CT **und** Erreichbarkeit vom Host (`http://<CT-IP>:8090/api/health`)
+3. Web UI öffnen, mit dem Summary-Passwort anmelden, Proton-Config speichern →
+   Tunnel startet automatisch; „Test“ beweist die öffentliche IP durch den Tunnel
+4. `pct reboot <CT-ID>` → `onboot: 1` startet den CT, systemd startet die App nach
    `network-online.target`, `wg-quick@proton` bringt den Tunnel automatisch wieder hoch
-4. Web UI wieder erreichbar unter `http://<LXC-IP>:8090`, Login mit dem Installations-Passwort
+5. Web UI wieder erreichbar unter `http://<LXC-IP>:8090`, Login mit dem Passwort
+6. `UPDATE=1` aktualisiert App, Unit, Firewall und Watchdog und behält Config,
+   Passwort und UI-Einstellungen
 
 ## License
 

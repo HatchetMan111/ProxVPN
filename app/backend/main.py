@@ -446,7 +446,10 @@ def test():
         via_tunnel = next((p["ip"] for p in probes if p["ok"]), None)
     else:
         via_tunnel = None
-    rc, direct, err = _run(["curl", "-fsS", "-m", "8", "https://api.ipify.org"], timeout=12)
+    # Bind the "direct" request to eth0 as well: with the tunnel up, an
+    # unbound curl uses the tunnel policy route and would report the tunnel
+    # IP as the direct one.
+    rc, direct, err = _run(["curl", "-fsS", "-m", "8", "--interface", "eth0", "https://api.ipify.org"], timeout=12)
     return {
         "tunnel_up": st["up"],
         "killswitch_active": st["killswitch_active"],
@@ -564,7 +567,7 @@ def save_config(body: dict):
     # Users copy the Proton config together with surrounding text (mail,
     # chat, instructions) - only the block starting at [Interface] is config.
     conf = conf[conf.index("[Interface]"):].strip()
-    if "PrivateKey" not in conf:
+    if "privatekey" not in conf.lower():
         raise HTTPException(400, "Config has no PrivateKey.")
     conf, config_adjusted = _sanitize_ipv6_entries(conf)
     try:
@@ -751,7 +754,7 @@ def _endpoint_from_conf() -> str | None:
         text = WG_CONF.read_text()
     except OSError:
         return None
-    m = re.search(r"^Endpoint\s*=\s*(\S+)", text, re.MULTILINE)
+    m = re.search(r"^Endpoint\s*=\s*(\S+)", text, re.MULTILINE | re.IGNORECASE)
     if not m:
         return None
     value = m.group(1).strip()
@@ -834,7 +837,7 @@ def diagnose():
         "Forward-Policy: drop ohne Tunnel" if st["killswitch_active"]
         else "Forward-Policy offen – in den Firewall-Einstellungen prüfbar (gewollt, wenn Kill Switch aus).")
 
-    rc, out, err = _run(["journalctl", "-u", f"wg-quick@{WG_IF}", "-n", "30", "--no-pager"], timeout=15)
+    rc, out, err = _run(["journalctl", "-b", "-u", f"wg-quick@{WG_IF}", "-n", "30", "--no-pager"], timeout=15)
 
     hint_map = [
         ("WireGuard-Config vorhanden", "Zuerst eine Proton-WireGuard-Config im Setup einfügen und speichern (ganzer Dateiinhalt inkl. [Interface] und [Peer])."),
@@ -863,7 +866,7 @@ def diagnose():
 
 @app.get("/api/logs")
 def logs():
-    rc, out, err = _run(["journalctl", "-u", "proxvpn", "-n", "100", "--no-pager"])
+    rc, out, err = _run(["journalctl", "-b", "-u", "proxvpn", "-n", "100", "--no-pager"])
     return {"logs": out or err}
 
 

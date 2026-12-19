@@ -44,6 +44,13 @@ grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified b
 grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct logs" || ok "catch avoids invalid pct logs"
 grep -q 'remove_tun_conf_lines' "$REPO/install/proxvpn.sh" && ok "TUN passthrough rollback present" || bad "TUN passthrough rollback present"
 grep -q 'warn_if_unreachable_from_host' "$REPO/install/proxvpn.sh" && ok "host-side UI reachability check present" || bad "host-side UI reachability check present"
+grep -q 'apt_install "curl wget' "$REPO/install/proxvpn.sh" && ok "UPDATE installs wget (fetch helper dependency)" || bad "UPDATE installs wget"
+grep -q 'apt_install "wireguard' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
+grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for DHCP+DNS before apt" || bad "installer waits for network"
+grep -q 'WATCHDOG_ENV_SET' "$REPO/install/proxvpn.sh" && ok "explicit WATCHDOG/KILL_SWITCH override UI settings" || bad "env settings override present"
+grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer respects disabled setting" || bad "watchdog respects disabled setting"
+grep -q '"-b", "-u", f"wg-quick@{WG_IF}"' "$REPO/app/backend/main.py" && ok "diagnose reads current-boot journal only" || bad "diagnose journal current boot"
+grep -q -- '--interface", "eth0"' "$REPO/app/backend/main.py" && ok "direct IP probe bound to eth0" || bad "direct IP probe bound to eth0"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
@@ -108,9 +115,17 @@ exit 0
 EOF
 cat > "$TMP/bin/curl" <<'EOF'
 #!/bin/bash
-# bind to tunnel interface? then simulate a tunnel answer
-for a in "$@"; do [[ "$a" == "--interface" ]] && { echo "203.0.113.7"; exit 0; }; done
-echo "198.51.100.9"
+# --interface proton -> tunnel answer; --interface eth0 -> direct answer
+iface=""; prev=""
+for a in "$@"; do
+  [[ "$prev" == "--interface" ]] && iface="$a"
+  prev="$a"
+done
+case "$iface" in
+  proton) echo "203.0.113.7" ;;
+  eth0)   echo "198.51.100.9" ;;
+  *)      echo "192.0.2.55" ;;
+esac
 EOF
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
@@ -149,6 +164,7 @@ t = r.json()
 ck("test verdict tunnel", "tunnel" in t["verdict"])
 ck("test public ip from tunnel", t["public"]["ip"] == "203.0.113.7")
 ck("test marks via=tunnel", t["public"]["via"] == "tunnel")
+ck("test direct ip bound to eth0", t["public"]["direct_ip"] == "198.51.100.9")
 
 r = c.post("/api/config", json={"config": "nope"}); ck("bad config rejected 400", r.status_code == 400)
 r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = first\n[Peer]\nPublicKey = y"}); ck("good config accepted", r.status_code == 200)
@@ -158,6 +174,9 @@ r = c.post("/api/config", json={"config": "[Interface]\nPrivateKey = SECOND-brok
 ck("broken config rejected 400", r.status_code == 400)
 ck("previous good config restored", "PrivateKey = first" in pathlib.Path(os.environ["PROXVPN_WG_CONF"]).read_text())
 pathlib.Path(os.environ["MOCK_STRIP_FAIL"]).unlink()
+
+r = c.post("/api/config", json={"config": "[Interface]\nprivatekey = lower\n[Peer]\nPublicKey = y"})
+ck("lowercase privatekey accepted", r.status_code == 200)
 
 # Windows-pasted Proton config: BOM + CRLF must be normalized before strip
 r = c.post("/api/config", json={"config": "\ufeff[Interface]\r\nPrivateKey = crlfkey\r\n[Peer]\r\nPublicKey = y\r\nEndpoint = example.invalid:51820\r\n"})

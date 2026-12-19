@@ -37,6 +37,9 @@ WG_IF="proton"                 # wireguard interface name (matches /etc/wireguar
 ALLOW_CIDR="${ALLOW_CIDR:-}"   # empty = any LAN client may use the gateway
 DNS_SERVERS="${DNS_SERVERS:-}" # comma-separated LAN DNS IPs (AdGuard/Pi-hole) bypassing the tunnel
 NO_IPV6="${NO_IPV6:-0}"        # 1 = do not install the IPv6 kill switch
+KILL_SWITCH_ENV_SET=0; [[ -n "${KILL_SWITCH:-}" ]] && KILL_SWITCH_ENV_SET=1
+WATCHDOG_ENV_SET=0; [[ -n "${WATCHDOG:-}" ]] && WATCHDOG_ENV_SET=1
+KILL_SWITCH="${KILL_SWITCH:-1}" # 0 = kill switch off (forwarding allowed directly)
 WATCHDOG="${WATCHDOG:-1}"      # 0 = no tunnel auto-reconnect watchdog
 UPDATE="${UPDATE:-0}"          # 1 = update an existing proxvpn container in place
 REINSTALL="${REINSTALL:-0}"    # 1 = destroy existing proxvpn CT and rebuild
@@ -56,7 +59,7 @@ UI_PW=""
 # ----------------------- HELPERS -----------------------
 YW=$(echo "\033[33m"); RD=$(echo "\033[01;31m"); GN=$(echo "\033[1;92m"); CL=$(echo "\033[m")
 header_info() {
-  clear
+  clear 2>/dev/null || true
   echo -e "${RD}  ____            ____  __  __ ${CL}
  ${RD}|  _ \ _ __ ___ | __ )|  \/  |${CL}
  ${RD}| |_) | '_ \` _ \|  _ \| |\/| |${CL}
@@ -194,19 +197,22 @@ try:
 except Exception:
     existing = {}
 dns_arg = [x.strip() for x in sys.argv[2].split(",") if x.strip()]
-# preserve UI-tuned toggles/lists on UPDATE; env only fills gaps or explicit lists
+ks_default = sys.argv[1] == "1"
+wd_default = sys.argv[4] == "1"
+# Preserve UI-tuned values on UPDATE; an explicitly passed env value
+# (KILL_SWITCH=0/1, WATCHDOG=0/1, DNS_SERVERS, ALLOW_CIDR) wins.
 st = {
-    "killswitch": existing.get("killswitch", sys.argv[1] == "1"),
+    "killswitch": ks_default if sys.argv[5] == "1" else existing.get("killswitch", ks_default),
     "dns_servers": dns_arg or existing.get("dns_servers", []),
     "allow_cidr": sys.argv[3] or existing.get("allow_cidr", ""),
-    "watchdog": existing.get("watchdog", sys.argv[4] == "1"),
+    "watchdog": wd_default if sys.argv[6] == "1" else existing.get("watchdog", wd_default),
 }
 tmp = p.with_suffix(".tmp")
 tmp.write_text(json.dumps(st, indent=2))
 tmp.chmod(0o600)
 tmp.replace(p)
 PYEOF
-  ' _ "$([[ "${KILL_SWITCH:-1}" == "0" ]] && echo 0 || echo 1)" "$DNS_SERVERS" "$ALLOW_CIDR" "$([[ "$WATCHDOG" == "0" ]] && echo 0 || echo 1)"
+  ' _ "$([[ "$KILL_SWITCH" == "0" ]] && echo 0 || echo 1)" "$DNS_SERVERS" "$ALLOW_CIDR" "$([[ "$WATCHDOG" == "0" ]] && echo 0 || echo 1)" "$KILL_SWITCH_ENV_SET" "$WATCHDOG_ENV_SET"
 }
 
 # settings.json bootstrap: create when missing (v1/v2 upgrades) or when the
@@ -214,7 +220,7 @@ PYEOF
 ensure_settings() {
   local EXISTS=1
   pct exec "$CT_ID" -- test -f /etc/proxvpn/settings.json >/dev/null 2>&1 || EXISTS=0
-  if [[ $EXISTS == 0 || -n "$DNS_SERVERS" || -n "$ALLOW_CIDR" ]]; then
+  if [[ $EXISTS == 0 || -n "$DNS_SERVERS" || -n "$ALLOW_CIDR" || "$KILL_SWITCH_ENV_SET" == "1" || "$WATCHDOG_ENV_SET" == "1" ]]; then
     write_settings_file
     NEW_SETTINGS=1
   fi
@@ -242,6 +248,9 @@ write_killswitch() {
 }
 
 write_watchdog() {
+  local WD="1"
+  WD=$(pct exec "$CT_ID" -- /opt/proxvpn/venv/bin/python -c 'import json; print("1" if json.load(open("/etc/proxvpn/settings.json")).get("watchdog", True) else "0")' 2>/dev/null || echo 1)
+  [[ "$WD" == "0" || "$WD" == "1" ]] || WD=1
   pct exec "$CT_ID" -- bash -ec 'cat > /etc/systemd/system/proxvpn-watchdog.service <<EOF
 [Unit]
 Description=ProxVPN tunnel watchdog (restarts stale WireGuard handshake)
@@ -263,10 +272,47 @@ OnUnitActiveSec=60
 WantedBy=timers.target
 EOF
   systemctl daemon-reload
-  systemctl enable proxvpn-watchdog.timer >/dev/null 2>&1
-  systemctl start proxvpn-watchdog.timer
-'
-  msg_ok "Tunnel watchdog armed (restarts tunnel when handshake is stale >180 s)"
+  if [[ "$1" == "1" ]]; then
+    systemctl enable proxvpn-watchdog.timer >/dev/null 2>&1
+    systemctl restart proxvpn-watchdog.timer >/dev/null 2>&1
+  else
+    systemctl disable --now proxvpn-watchdog.timer >/dev/null 2>&1 || true
+  fi
+' _ "$WD"
+  if [[ "$WD" == "1" ]]; then
+    msg_ok "Tunnel watchdog armed (restarts tunnel when handshake is stale >180 s)"
+  else
+    msg_info "Tunnel watchdog disabled (watchdog=false in settings; enable it in the Web UI)"
+  fi
+}
+
+# Install packages inside the CT with retries: right after first boot DHCP
+# and DNS can take a moment, and a single failed 'apt-get update' used to
+# abort the whole installation. $1 = space separated package list.
+apt_install() {
+  pct exec "$CT_ID" -- bash -ec '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
+    read -r -a pkgs <<< "$1"
+    ok=0
+    for attempt in 1 2 3 4 5; do
+      if apt-get update -qq && apt-get install -y -qq "${pkgs[@]}" >/dev/null; then ok=1; break; fi
+      echo "INFO: apt-get failed (attempt $attempt) - retrying (network/DNS may still be coming up)" >&2
+      sleep 4
+    done
+    [[ $ok == 1 ]] || { echo "ERROR: apt-get update/install failed after 5 attempts - check CT network/DNS" >&2; exit 1; }
+  ' _ "$1"
+}
+
+wait_ct_network() {
+  local _i
+  for _i in $(seq 1 30); do
+    if pct exec "$CT_ID" -- bash -ec 'ip -4 route show default 2>/dev/null | grep -q . && getent hosts deb.debian.org >/dev/null 2>&1' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 verify_service() {
@@ -407,12 +453,7 @@ if [[ "$UPDATE" == "1" ]]; then
   [[ -n "$CT_ID" ]] || { msg_error "UPDATE=1 but no container named '${CT_NAME}' exists."; exit 1; }
   msg_info "UPDATE: refreshing ${APP} inside existing CT ${CT_ID}"
 
-  pct exec "$CT_ID" -- bash -ec '
-    set -e
-    export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
-    apt-get update -qq
-    apt-get install -y -qq curl ca-certificates python3 python3-venv wireguard nftables python3-pip resolvconf >/dev/null
-  '
+  apt_install "curl wget ca-certificates python3 python3-venv wireguard nftables python3-pip resolvconf"
 
   msg_info "Fetching updated ${APP} sources (with download retry)"
   fetch_app_sources
@@ -544,19 +585,17 @@ if ! wait_ct_up; then
   wait_ct_up || { msg_error "Container did not become reachable within 30s - check 'pct status ${CT_ID}'"; exit 1; }
   msg_info "Continuing without TUN passthrough (the UI Diagnose will flag it)"
 fi
-sleep 2
-msg_ok "Container is up"
+if wait_ct_network; then
+  msg_ok "Container is up (network + DNS ready)"
+else
+  msg_info "Container is up (network/DNS not ready yet - apt retries automatically)"
+fi
 
 # ----------------------- INSIDE CT: BASE PACKAGES -----------------------
 # NOTE: no nodejs/npm - the frontend is prebuilt and shipped in the repo.
 # Node in the CT caused CPU spikes on small hosts and is a needless attack surface.
 msg_info "Installing base packages inside CT (this can take a few minutes)"
-pct exec "$CT_ID" -- bash -ec '
-  export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
-  apt-get update -qq
-  apt-get install -y -qq wireguard nftables python3 python3-venv python3-pip \
-    curl wget ca-certificates resolvconf >/dev/null
-'
+apt_install "wireguard nftables python3 python3-venv python3-pip curl wget ca-certificates resolvconf"
 msg_ok "Base packages installed"
 
 # ----------------------- INSIDE CT: APP -----------------------
