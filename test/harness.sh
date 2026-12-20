@@ -17,6 +17,7 @@ python3 -m py_compile "$REPO/app/backend/main.py" 2>/dev/null && ok "main.py com
 echo "== 2. Installer static invariants =="
 bash -n "$REPO/install/proxvpn.sh" && ok "installer parses" || bad "installer parses"
 grep -q 'UPDATE=1' "$REPO/install/proxvpn.sh" && ok "UPDATE mode documented" || bad "UPDATE mode documented"
+grep -q 'CT_NAME="${CT_NAME:-${APP}}"' "$REPO/install/proxvpn.sh" && ok "CT_NAME env override honored" || bad "CT_NAME env override honored"
 grep -q 'app/backend/static/index.html' "$REPO/install/proxvpn.sh" && ok "installer verifies prebuilt frontend" || bad "installer verifies prebuilt frontend"
 grep -q 'nodejs npm' "$REPO/install/proxvpn.sh" && bad "installer still installs nodejs/npm" || ok "no Node in CT"
 grep -q 'Web UI password' "$REPO/install/proxvpn.sh" && ok "installer prints UI password" || bad "installer prints UI password"

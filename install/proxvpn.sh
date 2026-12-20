@@ -59,7 +59,7 @@ UPDATE="${UPDATE:-0}"          # 1 = update an existing proxvpn container in pla
 REINSTALL="${REINSTALL:-0}"    # 1 = destroy existing proxvpn CT and rebuild
 
 CT_ID="${CT_ID:-auto}"         # next free ID if "auto"
-CT_NAME="${APP}"
+CT_NAME="${CT_NAME:-${APP}}"
 CORES="${CORES:-2}"
 RAM="${RAM:-1024}"             # MiB
 DISK="${DISK:-4}"              # GiB
