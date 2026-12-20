@@ -57,6 +57,8 @@ grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv
 grep -q 'write_resolvfix' "$REPO/install/proxvpn.sh" && ok "boot-time resolv.conf guard (PVE pre-start hook)" || bad "resolvfix guard present"
 grep -q 'proxvpn-resolvfix.service' "$REPO/install/proxvpn.sh" && ok "resolvfix systemd unit installed" || bad "resolvfix unit installed"
 grep -q '_ensure_mtu' "$REPO/app/backend/main.py" && ok "backend injects safe MTU 1280 when config omits it" || bad "MTU sanitizer present"
+grep -q 'table ip6 proxvpn6 {' "$REPO/app/backend/main.py" && ! grep -q 'table inet proxvpn6 {' "$REPO/app/backend/main.py" && ok "IPv6 kill switch uses ip6 family (does not drop IPv4 forwarding)" || bad "ip6 family table"
+grep -q '^flush ruleset' "$REPO/app/backend/main.py" && bad "regen still flushes whole ruleset" || ok "regen preserves foreign/wg-quick nft tables"
 grep -q 'DNS resolution failed' "$REPO/app/backend/main.py" && ok "test verdict names DNS failure explicitly" || bad "test DNS verdict"
 grep -q 'WATCHDOG_ENV_SET' "$REPO/install/proxvpn.sh" && ok "explicit WATCHDOG/KILL_SWITCH override UI settings" || bad "env settings override present"
 grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok "watchdog timer respects disabled setting" || bad "watchdog respects disabled setting"
@@ -253,7 +255,7 @@ nft_conf = pathlib.Path(os.environ["PROXVPN_NFT_CONF"])
 if not nft_conf.exists():
     reg = m.regen_firewall(); ck("regen initial ok", reg["ok"] is True)
 ck("regen renders forward drop", "policy drop" in nft_conf.read_text())
-ck("regen renders v6 table", "proxvpn6" in nft_conf.read_text())
+ck("regen renders v6 table as ip6 family", "table ip6 proxvpn6" in nft_conf.read_text() and "table inet proxvpn6 {" not in nft_conf.read_text())
 ck("regen renders dns bypass", "dport 53" not in nft_conf.read_text())  # no dns configured yet
 
 r = c2.post("/api/settings", headers=H3, json={"dns_servers": ["not-an-ip"]})
@@ -289,7 +291,7 @@ ck("ipv6 cidr uses ip6 keyword", "ip6 saddr 2001:db8::/32" in conf)
 # NO_IPV6 drops the proxvpn6 table, unset restores it
 os.environ["PROXVPN_NO_IPV6"] = "1"
 reg = m.regen_firewall()
-ck("NO_IPV6 regen excludes v6 table", reg["ok"] and "proxvpn6" not in nft_conf.read_text())
+ck("NO_IPV6 regen excludes v6 table", reg["ok"] and "table ip6 proxvpn6 {" not in nft_conf.read_text())
 os.environ.pop("PROXVPN_NO_IPV6", None)
 m.regen_firewall()
 ck("v6 table restored", "proxvpn6" in nft_conf.read_text())

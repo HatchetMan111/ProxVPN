@@ -246,10 +246,15 @@ def _render_nftables(st: dict) -> str:
         fwd.append(f'    {fam} daddr {ip} udp dport 53 counter accept comment "dns"')
         fwd.append(f'    {fam} daddr {ip} tcp dport 53 counter accept comment "dns"')
 
-    v6_table = []
+    v6_table = ""
     if os.environ.get("PROXVPN_NO_IPV6", "0") != "1":
-        v6_table = [f"""
-table inet proxvpn6 {{
+        # Must be family "ip6" (NOT "inet"): an inet table with an empty
+        # forward chain policy drop also matches IPv4 and silently drops ALL
+        # forwarded LAN client traffic. table inet proxvpn above already
+        # handles IPv4 (and IPv6 accepts); proxvpn6 only blocks IPv6 when the
+        # kill switch is on.
+        v6_table = f"""
+table ip6 proxvpn6 {{
   chain forward {{
     type filter hook forward priority 0; policy {policy};
   }}
@@ -258,10 +263,19 @@ table inet proxvpn6 {{
     oifname "{WG_IF}" masquerade
   }}
 }}
-"""]
+"""
 
     return f"""#!/usr/sbin/nft -f
-flush ruleset
+
+# Replace only the ProxVPN tables. A global "flush ruleset" would also wipe
+# wg-quick-proton (preraw/premangle/postmangle) and any foreign tables on
+# every settings change.
+table inet proxvpn
+delete table inet proxvpn
+table inet proxvpn6
+delete table inet proxvpn6
+table ip6 proxvpn6
+delete table ip6 proxvpn6
 
 table inet proxvpn {{
   chain input {{
@@ -277,8 +291,7 @@ table inet proxvpn {{
     oifname "{WG_IF}" masquerade
   }}
 }}
-
-{chr(10).join(v6_table) if v6_table else ""}"""
+{v6_table}"""
 
 
 def regen_firewall() -> dict:

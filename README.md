@@ -133,6 +133,7 @@ Boots**. Die häufigsten Ursachen:
 | `wg-quick up` scheitert an Routen (`rtnetlink: Cannot add`) | Proton-`AllowedIPs` enthält `::/0`, CT hat aber keine globale IPv6 | Behoben: Beim Speichern werden IPv6-Einträge (`::/0`, `Address`, `DNS`) auf IPv4-only-CTs automatisch entfernt (Hinweis im Toast) |
 | `resolvconf not found` im wg-quick-Log | Paket fehlt (Proton-Config setzt `DNS = …`) | Behoben: `resolvconf` ist in den apt-Listen von Install + Update |
 | Tunnel startet nicht neu, obwohl Watchdog aktiv sein sollte | Watchdog in den UI-Einstellungen deaktiviert (`watchdog: false`) | In der UI „Firewall & Einstellungen“ → Tunnel-Watchdog einschalten (oder `WATCHDOG=1 UPDATE=1`) |
+| LAN-Client pingt Gateway, kommt aber nicht ins Internet (Forward-Counter bleiben 0) | IPv6-Tabelle war fälschlich `table inet proxvpn6` mit leerer `forward`-Chain `policy drop` und hat damit auch IPv4-Verkehr verworfen | Behoben: IPv6-Kill-Switch ist jetzt `table ip6 proxvpn6`; `UPDATE=1` + Einstellungen speichern/Regen lädt die Tabellen neu |
 | Kachel „Tunnel“ grün / frischer Handshake, aber Test & Browser scheitern mit `Resolving timed out` | Proxmox-Start-Hook hat `/etc/resolv.conf` mit nicht erreichbarem Host-DNS überschrieben; `DNS = 10.2.0.1` wird ignoriert | Behoben: `proxvpn-resolvfix.service` (per `UPDATE=1` nachrüsten) — `/etc/resolv.conf` muss Symlink auf `../run/resolvconf/resolv.conf` sein |
 | Handshake & DNS ok, aber HTTPS-Test läuft in Timeout (kleine Pakete gehen, große TLS-Antworten nicht) | wg-quick-Default-MTU 1420 ist auf Strecken mit kleinerem Path-MTU (PPPoE/VPN/NAT) zu groß | Behoben: Backend ergänzt bei Proton-Configs ohne MTU automatisch `MTU = 1280` (eine explizite `MTU = ...` bleibt erhalten) |
 
@@ -266,7 +267,7 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root (50 Checks)
+bash test/harness.sh     # offline, kein Proxmox, kein Root (52 Checks)
 ```
 
 Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)
