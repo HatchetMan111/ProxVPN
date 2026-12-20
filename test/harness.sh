@@ -48,10 +48,10 @@ grep -q 'gzip -t' "$REPO/install/proxvpn.sh" && ok "tarball integrity verified b
 grep -q 'pct logs' "$REPO/install/proxvpn.sh" && bad "catch uses invalid pct logs" || ok "catch avoids invalid pct logs"
 grep -q 'remove_tun_conf_lines' "$REPO/install/proxvpn.sh" && ok "TUN passthrough rollback present" || bad "TUN passthrough rollback present"
 grep -q 'warn_if_unreachable_from_host' "$REPO/install/proxvpn.sh" && ok "host-side UI reachability check present" || bad "host-side UI reachability check present"
-grep -q 'apt_install "curl wget' "$REPO/install/proxvpn.sh" && ok "UPDATE installs wget (fetch helper dependency)" || bad "UPDATE installs wget"
+grep -q 'UPDATE_PKGS="curl wget' "$REPO/install/proxvpn.sh" && ok "UPDATE installs wget (fetch helper dependency)" || bad "UPDATE installs wget"
 grep -q -- '--no-install-recommends' "$REPO/install/proxvpn.sh" && ok "apt skips recommends (no gcc/kernel bloat)" || bad "apt no-install-recommends"
 grep -q 'wireguard-tools nftables' "$REPO/install/proxvpn.sh" && ok "uses wireguard-tools (not kernel-pulling metapackage)" || bad "wireguard-tools used"
-grep -q 'apt_install "wireguard' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
+grep -q 'apt_install "$FRESH_PKGS"' "$REPO/install/proxvpn.sh" && ok "fresh install uses apt retry helper" || bad "fresh install uses apt retry helper"
 grep -q 'wait_ct_network' "$REPO/install/proxvpn.sh" && ok "installer waits for DHCP+DNS before apt" || bad "installer waits for network"
 grep -q 'resolvconf -u' "$REPO/install/proxvpn.sh" && ok "installer heals resolv.conf after resolvconf install" || bad "resolvconf DNS heal present"
 grep -q 'write_resolvfix' "$REPO/install/proxvpn.sh" && ok "boot-time resolv.conf guard (PVE pre-start hook)" || bad "resolvfix guard present"
@@ -65,6 +65,14 @@ grep -q 'disable --now proxvpn-watchdog.timer' "$REPO/install/proxvpn.sh" && ok 
 grep -q 'WATCHDOG_ACTIVE' "$REPO/install/proxvpn.sh" && ok "summary reflects actual watchdog state" || bad "summary watchdog state"
 grep -q '"-b", "-u", f"wg-quick@{WG_IF}"' "$REPO/app/backend/main.py" && ok "diagnose reads current-boot journal only" || bad "diagnose journal current boot"
 grep -q -- '--interface", "eth0"' "$REPO/app/backend/main.py" && ok "direct IP probe bound to eth0" || bad "direct IP probe bound to eth0"
+grep -q 'VPN_LAN' "$REPO/install/proxvpn.sh" && ok "optional dedicated VPN-LAN flag present" || bad "VPN_LAN flag present"
+grep -q 'ensure_lan2_bridge' "$REPO/install/proxvpn.sh" && ok "VPN-LAN bridge helper present" || bad "VPN-LAN bridge helper present"
+grep -q 'write_lan2_config' "$REPO/install/proxvpn.sh" && ok "VPN-LAN DHCP config helper present" || bad "VPN-LAN DHCP helper present"
+grep -q 'dnsmasq-base' "$REPO/install/proxvpn.sh" && ok "VPN-LAN installs dnsmasq-base" || bad "dnsmasq-base installed"
+grep -q -- '--net1' "$REPO/install/proxvpn.sh" && ok "VPN-LAN adds second CT interface net1" || bad "net1 configured"
+grep -q 'proxvpn-dhcp.service' "$REPO/install/proxvpn.sh" && ok "VPN-LAN DHCP systemd unit present" || bad "VPN-LAN DHCP unit present"
+grep -q '_lan2_config' "$REPO/app/backend/main.py" && ok "backend reads VPN-LAN config" || bad "backend LAN2 config reader"
+grep -q 'lan2_isolation' "$REPO/app/backend/main.py" && ok "VPN-LAN isolation rules present" || bad "VPN-LAN isolation rules"
 
 echo "== 3. Backend behaviour (mocked) =="
 TMP=$(mktemp -d)
@@ -154,6 +162,7 @@ export PROXVPN_AUTH_FILE="$TMP/etc/auth.json"
 export PROXVPN_WG_CONF="$TMP/wg/proton.conf"; mkdir -p "$TMP/wg"
 export PROXVPN_SETTINGS_FILE="$TMP/etc/settings.json"
 export PROXVPN_NFT_CONF="$TMP/etc/nftables.conf"
+export PROXVPN_LAN2_FILE="$TMP/etc/lan2.json"
 
 python3 - "$REPO/app/backend" <<'PY' || bad "backend test run"
 import importlib.util, json, os, sys, pathlib
@@ -257,6 +266,29 @@ if not nft_conf.exists():
 ck("regen renders forward drop", "policy drop" in nft_conf.read_text())
 ck("regen renders v6 table as ip6 family", "table ip6 proxvpn6" in nft_conf.read_text() and "table inet proxvpn6 {" not in nft_conf.read_text())
 ck("regen renders dns bypass", "dport 53" not in nft_conf.read_text())  # no dns configured yet
+ck("status has no VPN-LAN without lan2.json", c.get("/api/status").json().get("lan2") is None)
+
+# --- optional dedicated VPN-LAN (Variante B) rendering ---
+lan2_path = pathlib.Path(os.environ["PROXVPN_LAN2_FILE"])
+lan2_path.write_text(json.dumps({
+    "enabled": True, "interface": "eth1", "cidr": "10.20.0.0/24", "gateway": "10.20.0.1",
+    "dns": ["1.1.1.1", "9.9.9.9"], "bridge": "vmbr1",
+    "dhcp_start": "10.20.0.100", "dhcp_end": "10.20.0.200",
+}))
+reg = m.regen_firewall()
+conf = nft_conf.read_text()
+ck("lan2 regen ok", reg["ok"] is True)
+ck("lan2 forward rule rendered", 'iifname "eth1" ip saddr 10.20.0.0/24 oifname "proton" counter accept comment "tunnel_fwd"' in conf)
+ck("lan2 reverse rule rendered", 'iifname "proton" oifname "eth1" counter accept comment "tunnel_rev"' in conf)
+ck("lan2 isolation rules rendered", conf.count('comment "lan2_isolation"') == 2)
+ck("lan2 UI port blocked on eth1", 'iifname "eth1" tcp dport 8090 drop comment "lan2_mgmt"' in conf)
+st_l2 = c.get("/api/status", headers=H3).json()
+ck("status exposes lan2 config", (st_l2.get("lan2") or {}).get("gateway") == "10.20.0.1" and st_l2["lan2"]["interface"] == "eth1")
+conf_off = m._render_nftables({**m._merged_settings(), "killswitch": False})
+ck("lan2 isolation holds even with kill switch off", "policy accept" in conf_off and conf_off.count('comment "lan2_isolation"') == 2)
+lan2_path.unlink()
+m.regen_firewall()
+ck("lan2 rules removed after unlink", "lan2_isolation" not in nft_conf.read_text())
 
 r = c2.post("/api/settings", headers=H3, json={"dns_servers": ["not-an-ip"]})
 ck("bad dns rejected 400", r.status_code == 400)

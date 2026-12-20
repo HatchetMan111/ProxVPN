@@ -11,6 +11,9 @@ Native **WireGuard**-Verbindung zu **ProtonVPN**, **permanenter nftables-Kill-Sw
   Bind-Mount für `/dev/net/tun` in die LXC-Config ein – vor dem ersten Start
   (und per `UPDATE=1` nachgerüstet, mit automatischem Rollback, falls ein
   PVE-Host den Container damit nicht starten kann)
+- **Optional eigenes VPN-LAN (Variante B, `VPN_LAN=1`)**: zweites CT-Interface
+  `eth1` an einer eigenen Bridge (`vmbr1`), DHCP-Server (dnsmasq) für das
+  VPN-Subnetz, Isolation von LAN1 und Management-UI nur auf LAN1
 - Web UI auf Port **8090** (bindet `0.0.0.0`, **Passwort-Login**, Session-Tokens, 12 h gültig)
 - **Kill Switch per UI schaltbar** (aus = bei getrenntem Tunnel geht LAN-Traffic direkt raus)
 - **DNS-Integration (AdGuard / Pi-hole)**: konfigurierte DNS-IPs umgehen den Kill Switch immer –
@@ -58,6 +61,13 @@ Optionale Variablen vor dem Einzeiler:
 | `VLAN` | – | VLAN-Tag (optional) |
 | `ROOTFS_STORAGE` | auto | erster lvm-thin, sonst `local-lvm` |
 | `WEB_PORT` | 8090 | Port der Web-UI im Container |
+| `VPN_LAN` | 0 | `1` = eigenes VPN-LAN (Variante B): `eth1` + DHCP + Isolation von LAN1 |
+| `LAN2_BRIDGE` | `vmbr1` | Proxmox-Bridge für das VPN-LAN (separate Bridge, nicht `vmbr0`) |
+| `LAN2_PORT` | – | physischer Port/VLAN-Interface, falls `LAN2_BRIDGE` noch nicht existiert und der Installer sie anlegen soll |
+| `LAN2_IP` | `10.20.0.1/24` | IPv4-Adresse von `eth1` im CT (Subnetz = VPN-LAN) |
+| `LAN2_DHCP_START` | `.100` im Subnetz | erste DHCP-Adresse für VPN-LAN-Clients |
+| `LAN2_DHCP_END` | `.200` im Subnetz | letzte DHCP-Adresse für VPN-LAN-Clients |
+| `LAN2_DNS` | `1.1.1.1,9.9.9.9` | DNS-Server, die VPN-LAN-Clients per DHCP erhalten (gehen durch den Tunnel) |
 | `ALLOW_CIDR` | – (alle) | nur dieses Subnetz darf das Gateway nutzen (später per UI änderbar) |
 | `DNS_SERVERS` | – | kommagetrennte LAN-DNS-IPs (AdGuard/Pi-hole), umgehen den Kill Switch |
 | `KILL_SWITCH` | 1 | `0` = Kill Switch ab Installation aus (überschreibt bei Update die UI-Einstellung) |
@@ -70,6 +80,17 @@ Optionale Variablen vor dem Einzeiler:
 ```bash
 CT_ID=125 ALLOW_CIDR=192.168.1.0/24 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
 ```
+
+Variante B (eigenes VPN-LAN) auf einem Host mit zweitem Netzwerkport:
+
+```bash
+VPN_LAN=1 LAN2_PORT=enp2s0 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/ProxVPN/main/install/proxvpn.sh)"
+```
+
+Existiert die Bridge `vmbr1` (mit zweitem Port oder VLAN) bereits in Proxmox,
+reicht `VPN_LAN=1` (bzw. `LAN2_BRIDGE=<name>`). Der Installer legt bei Bedarf
+`vmbr1` über die Proxmox-Netzwerk-API an, hängt `eth1` mit `LAN2_IP` an die
+Bridge, installiert `dnsmasq-base` und startet `proxvpn-dhcp.service`.
 
 Was der Installer macht:
 
@@ -164,13 +185,58 @@ table inet proxvpn {
   forward: policy drop; accept nur eth0 <-> proton (optional: ip saddr <ALLOW_CIDR>)
   postrouting: masquerade oifname "proton"
 }
-table inet proxvpn6 { forward: policy drop; postrouting: masquerade oifname "proton" }
+table ip6 proxvpn6 { forward: policy drop; postrouting: masquerade oifname "proton" }
 ```
 
 ⚠️ Ohne `ALLOW_CIDR` darf **jedes** Gerät im LAN das Gateway als Default-Gateway
 setzen. Wenn das nicht gewünscht ist, `ALLOW_CIDR` beim Installieren angeben.
 Der Kill Switch schützt **weitergeleiteten** Traffic der LAN-Clients; der
 Container selbst (z. B. der Public-IP-Test) ist nicht blockiert.
+
+### Variante A vs. Variante B (eigenes VPN-LAN)
+
+**Variante A – One-Armed-Gateway (Default, `VPN_LAN=0`)**
+
+- Ein einziges Interface `eth0` an `vmbr0` trägt sowohl LAN-Traffic als auch den
+  WireGuard-Uplink zu Proton.
+- Clients im **gleichen L2-Segment** wie `vmbr0` bekommen die LXC-IP als
+  Default-Gateway (per Router-DHCP/statisch) oder der Router bekommt eine
+  statische Route für weitere Subnetze.
+- Kein zweiter Port, kein Switch-VLAN nötig; ideal, wenn nur einzelne Geräte
+  oder das bestehende LAN über das Gateway gehen sollen.
+
+**Variante B – eigenes VPN-LAN (`VPN_LAN=1`, empfohlen für ein getrenntes
+VPN-Netz)**
+
+- Der CT bekommt ein zweites Interface `eth1` an einer **separaten Bridge**
+  (`LAN2_BRIDGE`, Default `vmbr1`). Diese Bridge nutzt einen zweiten
+  physischen Port oder ein 802.1Q-VLAN am Host; sie darf **nicht** dieselbe
+  Bridge wie `vmbr0` sein.
+- Am zweiten Port hängt ein eigener Switch bzw. ein VLAN-Access-Port. Geräte
+  dort bekommen per DHCP automatisch IP, Gateway (`LAN2_IP`, Default
+  `10.20.0.1`) und DNS (`LAN2_DNS`) vom CT.
+- Der CT forwardet **nur** `eth1` (VPN-Subnetz) ↔ `proton` und masqueradet auf
+  `proton`. LAN1/Proxmox und das VPN-LAN sind gegenseitig isoliert
+  (`lan2_isolation`-Drops), auch wenn der Kill Switch in der UI kurz
+  ausgeschaltet wird; die Web-UI auf Port 8090 ist von `eth1` nicht erreichbar.
+- Bei getrenntem Tunnel blockt der Kill Switch DHCP-Clients des VPN-LANs
+  komplett – kein Leak ins LAN oder direkt ins Internet.
+- Voraussetzung: zweiter freier Netzwerkport (oder VLAN-tauglicher Switch und
+  Trunk am Host). Der Installer kann die Bridge mit `LAN2_PORT=<port>`
+  anlegen; alternativ legst du sie vorher in der Proxmox-UI an.
+- Bestehende Installation nachrüsten (einmaliger CT-Neustart):
+  `VPN_LAN=1 LAN2_BRIDGE=vmbr1 UPDATE=1 bash -c "$(wget -qLO - ...)"`.
+  Bei späteren Updates bleiben `lan2.json`, `net1` und der DHCP-Dienst
+  erhalten; `VPN_LAN=1` (mit denselben `LAN2_*`-Werten) schreibt sie neu.
+
+**Anonymität:** Beide Varianten nutzen denselben Proton-Tunnel und denselben
+Kill Switch. Variante B macht das Surfen nicht „automatisch anonym“, sondern
+sorgt für saubere **Netztrennung**: dediziertes VPN-LAN, vom Hersteller
+mitgeliefertes DHCP/DNS, kein Zugriff auf LAN1/Proxmox und keine Chance, dass
+ein Gerät versehentlich am Tunnel vorbei ins Heimnetz routet. Für anonymes
+Surfen zählt zusätzlich, dass du im Browser nicht in persönliche Konten
+eingeloggt bist, keine identifizierenden Geräte-/Browser-Merkmale preisgibst
+und den Proton-Zugang nicht mit Klarnamen verknüpfst.
 
 ## Was der „Test“ wirklich prüft
 
@@ -267,7 +333,7 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root (52 Checks)
+bash test/harness.sh     # offline, kein Proxmox, kein Root (60 Checks)
 ```
 
 Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)

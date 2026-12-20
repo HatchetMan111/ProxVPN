@@ -47,6 +47,14 @@ KILL_SWITCH_ENV_SET=0; [[ -n "${KILL_SWITCH:-}" ]] && KILL_SWITCH_ENV_SET=1
 WATCHDOG_ENV_SET=0; [[ -n "${WATCHDOG:-}" ]] && WATCHDOG_ENV_SET=1
 KILL_SWITCH="${KILL_SWITCH:-1}" # 0 = kill switch off (forwarding allowed directly)
 WATCHDOG="${WATCHDOG:-1}"      # 0 = no tunnel auto-reconnect watchdog
+VPN_LAN="${VPN_LAN:-0}"        # 1 = dedicated VPN-LAN (Variante B): eth1 + DHCP + isolation
+LAN2_BRIDGE="${LAN2_BRIDGE:-vmbr1}"        # Proxmox bridge for the dedicated VPN-LAN
+LAN2_PORT="${LAN2_PORT:-}"                 # physical port to add to LAN2_BRIDGE if bridge is missing
+LAN2_IP="${LAN2_IP:-10.20.0.1/24}"         # eth1 address inside CT
+LAN2_DHCP_START="${LAN2_DHCP_START:-}"     # default: .100 in subnet
+LAN2_DHCP_END="${LAN2_DHCP_END:-}"         # default: .200 in subnet
+LAN2_DNS="${LAN2_DNS:-1.1.1.1,9.9.9.9}"    # DNS handed out to VPN-LAN clients (goes through tunnel)
+LAN2_CIDR=""; LAN2_GATEWAY=""; LAN2_NETMASK=""; LAN2_DNS_NORM=""; LAN2_ACTIVE=0
 UPDATE="${UPDATE:-0}"          # 1 = update an existing proxvpn container in place
 REINSTALL="${REINSTALL:-0}"    # 1 = destroy existing proxvpn CT and rebuild
 
@@ -259,6 +267,207 @@ write_killswitch() {
   else
     msg_ok "Kill switch applied: IPv4 + IPv6 forwarding policy + DNS exceptions from settings"
   fi
+}
+
+# ----------------------- OPTIONAL DEDICATED VPN-LAN (Variante B) -----------------------
+# VPN_LAN=1 gives the CT a second interface eth1 on LAN2_BRIDGE and runs a
+# DHCP server (dnsmasq, DHCP-only) on it. Clients on that switch get the CT as
+# gateway and public DNS; all forwarded traffic is forced through proton by
+# the nftables kill switch (no LAN1/Proxmox access, no leak when tunnel down).
+prepare_lan2() {
+  [[ "$VPN_LAN" == "1" ]] || return 0
+  local META
+  META=$(python3 - "$LAN2_IP" "$LAN2_DHCP_START" "$LAN2_DHCP_END" "$LAN2_DNS" 2>&1 <<'LAN2PY'
+import ipaddress, sys
+try:
+    iface = ipaddress.ip_interface(sys.argv[1])
+except ValueError as e:
+    raise SystemExit(f"ERROR: LAN2_IP invalid: {e}")
+net = iface.network
+if net.version != 4:
+    raise SystemExit("ERROR: LAN2_IP must be IPv4")
+if net.prefixlen < 16:
+    raise SystemExit("ERROR: LAN2 subnet too large (use /16 to /29)")
+hosts = list(net.hosts())
+if iface.ip not in hosts:
+    raise SystemExit("ERROR: LAN2_IP is not a usable host address in its subnet")
+if len(hosts) < 4:
+    raise SystemExit("ERROR: LAN2 subnet too small")
+def pick(arg, default):
+    if not arg:
+        return default
+    try:
+        ip = ipaddress.ip_address(arg)
+    except ValueError:
+        raise SystemExit(f"ERROR: invalid DHCP address {arg}")
+    if ip not in hosts:
+        raise SystemExit(f"ERROR: DHCP address {arg} is not in {net}")
+    return ip
+start = pick(sys.argv[2], hosts[min(99, len(hosts) // 2)])
+end = pick(sys.argv[3], hosts[min(199, len(hosts) - 1)])
+if int(start) > int(end):
+    raise SystemExit("ERROR: LAN2_DHCP_START > LAN2_DHCP_END")
+if start == iface.ip or end == iface.ip:
+    raise SystemExit("ERROR: DHCP range must not include LAN2_IP")
+dns = [x.strip() for x in sys.argv[4].split(",") if x.strip()]
+if not dns:
+    raise SystemExit("ERROR: LAN2_DNS is empty")
+for item in dns:
+    try:
+        parsed = ipaddress.ip_address(item)
+    except ValueError:
+        raise SystemExit(f"ERROR: invalid DNS address {item}")
+    if parsed.version != 4:
+        raise SystemExit(f"ERROR: LAN2_DNS must be IPv4: {item}")
+print(f"LAN2_CIDR={net}")
+print(f"LAN2_GATEWAY={iface.ip}")
+print(f"LAN2_NETMASK={net.netmask}")
+print(f"LAN2_DHCP_START={start}")
+print(f"LAN2_DHCP_END={end}")
+print("LAN2_DNS_NORM=" + ",".join(dns))
+LAN2PY
+) || { msg_error "VPN-LAN config invalid: ${META}"; exit 1; }
+  eval "$META"
+}
+
+lan2_bridge_exists() {
+  local NODE="$1"
+  if pvesh get "/nodes/${NODE}/network" --output-format json 2>/dev/null | python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if any(str(n.get("iface")) == sys.argv[1] for n in data) else 1)' "$LAN2_BRIDGE"; then
+    return 0
+  fi
+  ip link show dev "$LAN2_BRIDGE" >/dev/null 2>&1
+}
+
+ensure_lan2_bridge() {
+  [[ "$VPN_LAN" == "1" ]] || return 0
+  local NODE
+  NODE=$(hostname -s)
+  if lan2_bridge_exists "$NODE"; then
+    msg_ok "VPN-LAN bridge ${LAN2_BRIDGE} available"
+    return 0
+  fi
+  if [[ -z "$LAN2_PORT" ]]; then
+    msg_error "VPN_LAN=1: bridge ${LAN2_BRIDGE} does not exist."
+    msg_info "Create a Linux Bridge ${LAN2_BRIDGE} in the Proxmox UI (Network -> Create -> Linux Bridge) on your second NIC/VLAN,"
+    msg_info "or pass LAN2_PORT=<physical-port> so the installer creates ${LAN2_BRIDGE} automatically."
+    exit 1
+  fi
+  if ! ip link show dev "$LAN2_PORT" >/dev/null 2>&1; then
+    msg_error "LAN2_PORT=${LAN2_PORT} not found on host. Available: $(ls /sys/class/net | tr '\n' ' ')"
+    exit 1
+  fi
+  if [[ -e "/sys/class/net/${LAN2_PORT}/master" ]]; then
+    msg_error "LAN2_PORT=${LAN2_PORT} is already part of bridge $(basename "$(readlink "/sys/class/net/${LAN2_PORT}/master")") - use a free port."
+    exit 1
+  fi
+  if ! command -v ifreload >/dev/null 2>&1; then
+    msg_error "ifreload not found - create bridge ${LAN2_BRIDGE} in the Proxmox UI and re-run."
+    exit 1
+  fi
+  msg_info "Creating Proxmox bridge ${LAN2_BRIDGE} with port ${LAN2_PORT}"
+  pvesh create "/nodes/${NODE}/network" --iface "$LAN2_BRIDGE" --type bridge --bridge_ports "$LAN2_PORT" --autostart 1 >/dev/null \
+    || { msg_error "Could not create bridge ${LAN2_BRIDGE} via Proxmox API."; exit 1; }
+  pvesh set "/nodes/${NODE}/network" >/dev/null || { msg_error "Could not reload Proxmox network configuration."; exit 1; }
+  local _i
+  for _i in $(seq 1 15); do
+    if ip link show dev "$LAN2_BRIDGE" >/dev/null 2>&1; then
+      msg_ok "Bridge ${LAN2_BRIDGE} (port ${LAN2_PORT}) created"
+      return 0
+    fi
+    sleep 1
+  done
+  msg_error "Bridge ${LAN2_BRIDGE} did not become active - check Proxmox Network config."
+  exit 1
+}
+
+ensure_lan2_iface() {
+  [[ "$VPN_LAN" == "1" ]] || return 0
+  local DESIRED CURRENT
+  DESIRED="name=eth1,bridge=${LAN2_BRIDGE},ip=${LAN2_IP}"
+  CURRENT=$(pct config "$CT_ID" 2>/dev/null | awk '/^net1:/{sub(/^net1:[[:space:]]*/, ""); print; exit}' || true)
+  if [[ -n "$CURRENT" && "$CURRENT" == *"name=eth1"* && "$CURRENT" == *"bridge=${LAN2_BRIDGE}"* && "$CURRENT" == *"ip=${LAN2_IP}"* ]]; then
+    return 0
+  fi
+  msg_info "VPN-LAN: configuring eth1 (${LAN2_IP} on ${LAN2_BRIDGE}) - one CT restart follows"
+  pct set "$CT_ID" --net1 "$DESIRED" >/dev/null
+  pct reboot "$CT_ID" >/dev/null 2>&1 || { pct stop "$CT_ID" >/dev/null 2>&1 || true; pct start "$CT_ID" >/dev/null; }
+  if ! wait_ct_up; then
+    msg_error "CT ${CT_ID} did not come back after adding VPN-LAN interface net1"
+    exit 1
+  fi
+  wait_ct_network || true
+  msg_ok "VPN-LAN interface eth1 configured (${LAN2_IP})"
+}
+
+write_lan2_config() {
+  [[ "$VPN_LAN" == "1" ]] || return 0
+  msg_info "Configuring VPN-LAN DHCP on eth1 (${LAN2_CIDR})"
+  pct exec "$CT_ID" -- bash -ec '
+    set -e
+    mkdir -p /etc/proxvpn
+    python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" <<"LAN2CONF"
+import json, pathlib, sys
+iface, cidr, gw, netmask, dns_csv, start, end, bridge = sys.argv[1:9]
+dns = [x.strip() for x in dns_csv.split(",") if x.strip()]
+lan2 = {
+    "enabled": True,
+    "interface": iface,
+    "cidr": cidr,
+    "gateway": gw,
+    "netmask": netmask,
+    "dns": dns,
+    "dhcp_start": start,
+    "dhcp_end": end,
+    "bridge": bridge,
+}
+p = pathlib.Path("/etc/proxvpn/lan2.json")
+p.write_text(json.dumps(lan2, indent=2))
+p.chmod(0o600)
+dnsmasq = f"""# ProxVPN dedicated VPN-LAN DHCP (eth1). DHCP only: DNS is handed to the
+# clients and flows through the tunnel; the kill switch drops it if the tunnel is down.
+port=0
+interface={iface}
+bind-interfaces
+dhcp-range={start},{end},{netmask},12h
+dhcp-option=option:router,{gw}
+dhcp-option=option:dns-server,{dns_csv}
+dhcp-authoritative
+log-facility=-
+"""
+pathlib.Path("/etc/proxvpn/dnsmasq-lan2.conf").write_text(dnsmasq)
+unit = f"""[Unit]
+Description=ProxVPN DHCP server for dedicated VPN LAN ({iface})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/timeout 15 /bin/sh -c "until ip -4 addr show dev {iface} | grep -q inet; do sleep 1; done"
+ExecStart=/usr/sbin/dnsmasq --conf-file=/etc/proxvpn/dnsmasq-lan2.conf --keep-in-foreground
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+pathlib.Path("/etc/systemd/system/proxvpn-dhcp.service").write_text(unit)
+LAN2CONF
+    systemctl daemon-reload
+    systemctl enable proxvpn-dhcp.service >/dev/null 2>&1 || true
+    systemctl restart proxvpn-dhcp.service
+  ' _ eth1 "$LAN2_CIDR" "$LAN2_GATEWAY" "$LAN2_NETMASK" "$LAN2_DNS_NORM" "$LAN2_DHCP_START" "$LAN2_DHCP_END" "$LAN2_BRIDGE"
+  if ! pct exec "$CT_ID" -- bash -ec 'systemctl is-active proxvpn-dhcp.service >/dev/null && ip -4 addr show dev eth1 | grep -q "inet "'; then
+    msg_error "VPN-LAN DHCP service did not start - log:"
+    pct exec "$CT_ID" -- journalctl -u proxvpn-dhcp.service -b --no-pager -n 30 2>&1 | tail -n 30 || true
+    exit 1
+  fi
+  LAN2_ACTIVE=1
+  msg_ok "VPN-LAN ready: eth1 ${LAN2_GATEWAY} (${LAN2_CIDR}), DHCP ${LAN2_DHCP_START}-${LAN2_DHCP_END}, DNS ${LAN2_DNS_NORM}"
 }
 
 write_watchdog() {
@@ -522,14 +731,23 @@ print_summary() {
   echo "       The tunnel starts automatically after saving."
   echo "    2. Check the Tunnel tile is green, then 'Test' — the public IP" 
   echo "       must be a Proton IP. If not: 'Diagnose' button shows the cause."
-  echo "    3. Point clients to ${CT_IP} as default gateway (or add a static"
-  echo "       route on your router). The built-in 'Anleitung' card in the UI"
-  echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
+  if [[ "${LAN2_ACTIVE:-0}" == "1" ]]; then
+    echo "    3. VPN-LAN (${LAN2_BRIDGE} -> eth1): connect the VPN switch/devices there."
+    echo "       They receive IP + gateway ${LAN2_GATEWAY} + DNS ${LAN2_DNS_NORM} via DHCP."
+    echo "       Only VPN traffic is allowed; the Web UI stays reachable on LAN1 only."
+  else
+    echo "    3. Point clients to ${CT_IP} as default gateway (or add a static"
+    echo "       route on your router). The built-in 'Anleitung' card in the UI"
+    echo "       explains clients, AdGuard/Pi-hole and troubleshooting step by step."
+  fi
   [[ "${NEW_SETTINGS:-0}" == "1" ]] && echo "  Settings written (/etc/proxvpn/settings.json) — editable in the Web UI."
   if [[ "${WATCHDOG_ACTIVE:-1}" == "1" ]]; then
     echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF} + watchdog)."
   else
     echo "  Tunnel auto-reconnects after reboot (wg-quick@${WG_IF}); watchdog disabled."
+  fi
+  if [[ "${LAN2_ACTIVE:-0}" == "1" ]]; then
+    echo "  VPN-LAN active: eth1 ${LAN2_GATEWAY} on ${LAN2_BRIDGE}, DHCP ${LAN2_DHCP_START}-${LAN2_DHCP_END}."
   fi
   [[ -n "$ALLOW_CIDR" ]] && echo "  Forwarding restricted to ${ALLOW_CIDR} (ALLOW_CIDR)."
   [[ -n "$DNS_SERVERS" ]] && echo "  DNS bypass for: ${DNS_SERVERS} (AdGuard/Pi-hole — see guide)."
@@ -547,14 +765,20 @@ for cmd in pct pvesh pveam wget; do
 done
 command -v python3 >/dev/null 2>&1 || { msg_error "python3 not found on the host (needed for password generation)."; exit 1; }
 header_info
+prepare_lan2
 
 # ----------------------- UPDATE MODE -----------------------
 if [[ "$UPDATE" == "1" ]]; then
   CT_ID=$(find_ct)
   [[ -n "$CT_ID" ]] || { msg_error "UPDATE=1 but no container named '${CT_NAME}' exists."; exit 1; }
   msg_info "UPDATE: refreshing ${APP} inside existing CT ${CT_ID}"
+  ensure_lan2_bridge
 
-  apt_install "curl wget ca-certificates python3 python3-venv wireguard-tools nftables python3-pip resolvconf"
+  UPDATE_PKGS="curl wget ca-certificates python3 python3-venv wireguard-tools nftables python3-pip resolvconf"
+  if [[ "$VPN_LAN" == "1" ]] || pct exec "$CT_ID" -- test -f /etc/proxvpn/lan2.json >/dev/null 2>&1; then
+    UPDATE_PKGS="${UPDATE_PKGS} dnsmasq-base"
+  fi
+  apt_install "$UPDATE_PKGS"
 
   msg_info "Fetching updated ${APP} sources (with download retry)"
   fetch_app_sources
@@ -567,11 +791,13 @@ if [[ "$UPDATE" == "1" ]]; then
   # Kill switch + unit are ours to manage: refresh both so an older install
   # (v1 = no IPv6 rules, no auth) ends up on the same state as a fresh install.
   ensure_settings
-  write_killswitch
   write_resolvfix
   write_unit
   write_watchdog
   ensure_tun_device
+  ensure_lan2_iface
+  write_lan2_config
+  write_killswitch
 
   # Auth bootstrap: keep an existing password, create one if the container
   # predates auth (otherwise the new backend would run with the UI wide open).
@@ -618,6 +844,9 @@ if [[ -n "$EXISTING_CT_ID" ]]; then
   fi
 fi
 
+# ----------------------- OPTIONAL VPN-LAN BRIDGE -----------------------
+ensure_lan2_bridge
+
 # ----------------------- STORAGE -----------------------
 msg_info "Detecting storage"
 # template storage: first storage with template content type
@@ -658,6 +887,10 @@ msg_ok "Template ready (${TEMPLATE_STORAGE}/${TEMPLATE})"
 msg_info "Creating LXC ${CT_ID} (${CORES} vCPU, ${RAM} MiB RAM, ${DISK} GiB disk)"
 NET_STRING="name=eth0,bridge=${BRIDGE},ip=dhcp"
 [[ -n "$VLAN" ]] && NET_STRING="${NET_STRING},tag=${VLAN}"
+PCT_NET_ARGS=(--net0 "$NET_STRING")
+if [[ "$VPN_LAN" == "1" ]]; then
+  PCT_NET_ARGS+=(--net1 "name=eth1,bridge=${LAN2_BRIDGE},ip=${LAN2_IP}")
+fi
 # NOTE: 'STORAGE:SIZE' lets pct create a fresh volume (e.g. vm-<id>-disk-0).
 # 'STORAGE:rootfs,size=...' would reference a non-existent existing volume
 # on lvm/lvmthin storages ("no such logical volume pve/rootfs").
@@ -665,7 +898,7 @@ pct create "$CT_ID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
   --hostname "$CT_NAME" \
   --cores "$CORES" --memory "$RAM" --swap 512 \
   --rootfs "${ROOTFS_STORAGE}:${DISK}" \
-  --net0 "$NET_STRING" \
+  "${PCT_NET_ARGS[@]}" \
   --unprivileged 1 --features nesting=1,keyctl=1 \
   --onboot 1 \
   --tags "$TAGS" >/dev/null
@@ -697,7 +930,11 @@ fi
 # NOTE: no nodejs/npm - the frontend is prebuilt and shipped in the repo.
 # Node in the CT caused CPU spikes on small hosts and is a needless attack surface.
 msg_info "Installing base packages inside CT (this can take a few minutes)"
-apt_install "wireguard-tools nftables python3 python3-venv python3-pip curl wget ca-certificates resolvconf"
+FRESH_PKGS="wireguard-tools nftables python3 python3-venv python3-pip curl wget ca-certificates resolvconf"
+if [[ "$VPN_LAN" == "1" ]]; then
+  FRESH_PKGS="${FRESH_PKGS} dnsmasq-base"
+fi
+apt_install "$FRESH_PKGS"
 msg_ok "Base packages installed"
 
 # ----------------------- INSIDE CT: APP -----------------------
@@ -719,12 +956,14 @@ msg_ok "Web UI password set (printed at the end of this install)"
 
 # ----------------------- KILL SWITCH / UNIT / VERIFY -----------------------
 ensure_settings
-write_killswitch
 write_resolvfix
 msg_info "Installing systemd service (Restart=always, after network-online)"
 write_unit
 msg_ok "Service proxvpn enabled and started"
 write_watchdog
+ensure_lan2_iface
+write_lan2_config
+write_killswitch
 
 msg_info "Verifying installation"
 if ! verify_service; then

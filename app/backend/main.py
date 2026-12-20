@@ -49,6 +49,7 @@ WEB_PORT = int(os.environ.get("PROXVPN_WEB_PORT", "8090"))
 TOKEN_TTL = 12 * 3600  # seconds a session token stays valid
 
 SETTINGS_FILE = Path(os.environ.get("PROXVPN_SETTINGS_FILE", "/etc/proxvpn/settings.json"))
+LAN2_FILE = Path(os.environ.get("PROXVPN_LAN2_FILE", "/etc/proxvpn/lan2.json"))
 NFT_CONF = Path(os.environ.get("PROXVPN_NFT_CONF", "/etc/nftables.conf"))
 WATCHDOG_TIMER = "proxvpn-watchdog.timer"
 SETTINGS_DEFAULTS = {
@@ -226,12 +227,59 @@ def _validate_cidr(raw: str) -> str:
     return str(ipaddress.ip_network(cidr, strict=False))  # raises ValueError -> 400
 
 
+def _lan2_config() -> dict | None:
+    """Optional dedicated VPN-LAN (Variante B): second CT interface + DHCP.
+
+    Installed by VPN_LAN=1 into /etc/proxvpn/lan2.json. Returns normalized
+    config or None when disabled/absent/invalid."""
+    try:
+        data = json.loads(LAN2_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("enabled", False):
+        return None
+    iface = str(data.get("interface") or "eth1").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", iface):
+        return None
+    try:
+        cidr = ipaddress.ip_network(str(data.get("cidr") or "").strip(), strict=False)
+    except ValueError:
+        return None
+    if cidr.version != 4:
+        return None
+    gateway = str(data.get("gateway") or "").strip()
+    try:
+        if ipaddress.ip_address(gateway) not in cidr:
+            return None
+    except ValueError:
+        return None
+    dns: list[str] = []
+    for item in data.get("dns", []) or []:
+        try:
+            parsed = ipaddress.ip_address(str(item).strip())
+        except ValueError:
+            continue
+        if parsed.version == 4:
+            dns.append(str(parsed))
+    return {
+        "enabled": True,
+        "interface": iface,
+        "cidr": str(cidr),
+        "gateway": gateway,
+        "dns": dns,
+        "bridge": str(data.get("bridge") or ""),
+        "dhcp_start": str(data.get("dhcp_start") or ""),
+        "dhcp_end": str(data.get("dhcp_end") or ""),
+    }
+
+
 def _render_nftables(st: dict) -> str:
     """Render the complete nftables.conf (IPv4 + IPv6) from settings."""
     ks = bool(st.get("killswitch", True))
     cidr_raw = _validate_cidr(st.get("allow_cidr", ""))
     cidr = ipaddress.ip_network(cidr_raw, strict=False) if cidr_raw else None
     dns, _bad = _norm_dns_servers(st.get("dns_servers", []))
+    lan2 = _lan2_config()
     policy = "drop" if ks else "accept"
     # nft needs the matching family keyword: "ip6 saddr" for IPv6, "ip" for IPv4
     src = f"{'ip6' if cidr and cidr.version == 6 else 'ip'} saddr {cidr} " if cidr else ""
@@ -241,6 +289,18 @@ def _render_nftables(st: dict) -> str:
         f'    iifname "eth0" {src}oifname "{WG_IF}" counter accept comment "tunnel_fwd"',
         f'    iifname "{WG_IF}" oifname "eth0" counter accept comment "tunnel_rev"',
     ]
+    input_extra = ""
+    if lan2:
+        l_if = lan2["interface"]
+        # Dedicated VPN-LAN: clients may only enter the tunnel (NAT is done
+        # in postrouting). Explicit isolation drops keep LAN1/Proxmox and
+        # LAN2 separate even while the kill switch is toggled off, and the
+        # Web-UI stays reachable on LAN1 only.
+        fwd.append(f'    iifname "{l_if}" oifname "eth0" counter drop comment "lan2_isolation"')
+        fwd.append(f'    iifname "eth0" oifname "{l_if}" counter drop comment "lan2_isolation"')
+        fwd.append(f'    iifname "{l_if}" ip saddr {lan2["cidr"]} oifname "{WG_IF}" counter accept comment "tunnel_fwd"')
+        fwd.append(f'    iifname "{WG_IF}" oifname "{l_if}" counter accept comment "tunnel_rev"')
+        input_extra = f'    iifname "{l_if}" tcp dport {WEB_PORT} drop comment "lan2_mgmt"\n'
     for ip in dns:  # LAN DNS answers directly, never squeezed through the tunnel
         fam = "ip6" if ipaddress.ip_address(ip).version == 6 else "ip"
         fwd.append(f'    {fam} daddr {ip} udp dport 53 counter accept comment "dns"')
@@ -280,7 +340,7 @@ delete table ip6 proxvpn6
 table inet proxvpn {{
   chain input {{
     type filter hook input priority 0; policy accept;
-    tcp dport {WEB_PORT} accept
+{input_extra}    tcp dport {WEB_PORT} accept
   }}
   chain forward {{
     type filter hook forward priority 0; policy {policy};
@@ -378,6 +438,7 @@ def _wg_status() -> dict:
 def status():
     st = _wg_status()
     st["web_port"] = WEB_PORT
+    st["lan2"] = _lan2_config()
     return st
 
 
@@ -886,6 +947,17 @@ def diagnose():
         "Forward-Policy: drop ohne Tunnel" if st["killswitch_active"]
         else "Forward-Policy offen – in den Firewall-Einstellungen prüfbar (gewollt, wenn Kill Switch aus).")
 
+    lan2 = _lan2_config()
+    if lan2:
+        l_if = lan2["interface"]
+        rc, out, _err = _run(["ip", "-4", "-o", "addr", "show", "dev", l_if])
+        ok_lan2 = rc == 0 and "inet " in out
+        add(f"VPN-LAN Schnittstelle {l_if} aktiv", ok_lan2,
+            out.splitlines()[0] if ok_lan2 and out else f"{l_if} hat keine IPv4-Adresse – LAN2/Net1 in Proxmox prüfen.")
+        rc, out, err = _run(["systemctl", "is-active", "proxvpn-dhcp.service"])
+        add("VPN-LAN DHCP-Server aktiv", rc == 0 and out == "active",
+            out or err or "proxvpn-dhcp.service nicht aktiv")
+
     rc, out, err = _run(["journalctl", "-b", "-u", f"wg-quick@{WG_IF}", "-n", "30", "--no-pager"], timeout=15)
 
     hint_map = [
@@ -896,6 +968,8 @@ def diagnose():
         ("Handshake frisch", "Interface da, aber kein frischer Handshake: falscher Server/Port oder UDP blockiert. Config mit anderem Proton-Server neu erzeugen (UDP 1194 statt 51820 probieren)."),
         ("Endpoint auflösbar", "CT kann den Proton-Hostnamen nicht auflösen – DNS im CT prüfen (muss vom Router per DHCP kommen, bevor der Tunnel steht)."),
         ("Auto-Start nach Reboot", "wg-quick@proton ist nicht enabled – Config einmal speichern, dann aktiviert die UI den Auto-Start."),
+        ("VPN-LAN Schnittstelle", "Die zweite Schnittstelle (eth1) hat keine IP – auf dem Host UPDATE=1 mit VPN_LAN=1 prüfen; net1 muss an der richtigen LAN2-Bridge hängen."),
+        ("VPN-LAN DHCP", "DHCP-Dienst für das VPN-LAN ist nicht aktiv – im CT 'journalctl -u proxvpn-dhcp -b --no-pager' prüfen (dnsmasq-base installiert? eth1 up?)."),
     ]
     hint = "Alle Prüfpunkte ok – Tunnel sollte laufen. Bleibt es getrennt, steht die Ursache im Log unten."
     journal_lower = (out or err or "").lower()
