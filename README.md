@@ -333,7 +333,7 @@ Fehler werden immer als **komplette Meldungskette** zurückgegeben
 ## Tests
 
 ```bash
-bash test/harness.sh     # offline, kein Proxmox, kein Root (60 Checks)
+bash test/harness.sh     # offline, kein Proxmox, kein Root (61 Checks)
 ```
 
 Die CI (GitHub Actions) prüft zusätzlich `bash -n`, ShellCheck (`-S warning`)
