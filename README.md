@@ -223,7 +223,14 @@ VPN-Netz)**
   komplett – kein Leak ins LAN oder direkt ins Internet.
 - Voraussetzung: zweiter freier Netzwerkport (oder VLAN-tauglicher Switch und
   Trunk am Host). Der Installer kann die Bridge mit `LAN2_PORT=<port>`
-  anlegen; alternativ legst du sie vorher in der Proxmox-UI an.
+  anlegen; alternativ legst du sie vorher in der Proxmox-UI an. Bei einem
+  einzigen Host-Port mit VLAN-Trunk im Switch beispielsweise eine Linux-VLAN-
+  Schnittstelle `enp1s0.20` in Proxmox anlegen und
+  `LAN2_PORT=enp1s0.20` übergeben.
+- `LAN2_DNS` sollte ein öffentlicher Resolver (Standard `1.1.1.1,9.9.9.9`) oder
+  ein durch den Tunnel erreichbarer DNS sein. Ein AdGuard/Pi-hole im LAN1 ist
+  vom VPN-LAN absichtlich nicht erreichbar (Isolation); LAN1-Clients können
+  AdGuard/Pi-hole dagegen weiter über den DNS-Bypass nutzen.
 - Bestehende Installation nachrüsten (einmaliger CT-Neustart):
   `VPN_LAN=1 LAN2_BRIDGE=vmbr1 UPDATE=1 bash -c "$(wget -qLO - ...)"`.
   Bei späteren Updates bleiben `lan2.json`, `net1` und der DHCP-Dienst
